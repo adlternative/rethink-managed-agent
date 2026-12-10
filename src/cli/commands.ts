@@ -62,7 +62,7 @@ agents delete <id>          removed if unused; archived (hidden, unusable for ne
   envs: `envs list
 envs get <id>
 envs create <name> --provider local|docker|e2b|byoc  (or: --name N)
-       [--image I] [--network none|bridge] [--plugin-host runner|sandbox] [--git URL [--ref R] | --local PATH]
+       [--image I] [--network none|bridge] [--git URL [--ref R] | --local PATH]
 envs delete <id>            removed if unused; archived if sessions are attached (they keep working)
 (byoc: the response carries worker_key once; run "worker --env <id> --key <worker_key>" on the machine that executes tools)`,
   sessions: `sessions list [--status idle|running|terminated] [--limit N] [--all]
@@ -214,7 +214,7 @@ async function envs(c: Ctx, [sub = "list", a]: string[]): Promise<void> {
   const { api, flags } = c;
   switch (sub) {
     case "list": case "ls":
-      return listOut(c, await api.json("GET", "/v1/environments"), ["ID", "NAME", "PROVIDER", "IMAGE", "NETWORK", "PLUGIN_HOST", "WORKSPACE"], (e) => [e.id, e.name, e.provider, e.image, e.network, e.plugin_host, e.workspace?.kind === "git" ? e.workspace.remote : e.workspace?.kind]);
+      return listOut(c, await api.json("GET", "/v1/environments"), ["ID", "NAME", "PROVIDER", "IMAGE", "NETWORK", "WORKSPACE"], (e) => [e.id, e.name, e.provider, e.image, e.network, e.workspace?.kind === "git" ? e.workspace.remote : e.workspace?.kind]);
     case "get": if (!a) usage("envs"); return c.print(await api.json("GET", `/v1/environments/${seg(a)}`));
     case "create": {
       const name = a ?? str(flags, "name");
@@ -222,7 +222,7 @@ async function envs(c: Ctx, [sub = "list", a]: string[]): Promise<void> {
       if (!name || !provider) usage("envs");
       const workspace = str(flags, "git") ? { kind: "git", remote: str(flags, "git"), ...(str(flags, "ref") ? { ref: str(flags, "ref") } : {}) }
         : str(flags, "local") ? { kind: "local", path: str(flags, "local") } : { kind: "empty" };
-      const env = await api.json("POST", "/v1/environments", { name, provider, image: str(flags, "image"), network: str(flags, "network"), plugin_host: str(flags, "plugin-host"), workspace });
+      const env = await api.json("POST", "/v1/environments", { name, provider, image: str(flags, "image"), network: str(flags, "network"), workspace });
       c.print(env);
       if (env?.worker_key && !c.json) c.io.stderr(`worker_key is shown only once. Start a worker with:\n  npm run cli -- worker --env ${env.id} --key ${env.worker_key}\n`);
       return;
@@ -546,7 +546,7 @@ const GROUPS: Record<string, (c: Ctx, args: string[]) => Promise<void>> = {
     const r = await c.api.json("GET", `/v1/plugins${q ? `?q=${seg(q)}` : ""}`);
     return listOut(c, r, ["NAME", "SOURCE", "RUNS ON", "DESCRIPTION"], (p) => [
       p.name, p.source,
-      [p.allowed.runner && "runner", p.allowed.sandbox && "sandbox"].filter(Boolean).join("+") || "blocked",
+      p.allowed ? "yes" : "blocked",
       (p.description ?? "").slice(0, 60),
     ]);
   },

@@ -25,7 +25,7 @@ export interface Principal {
   kind: "user" | "org" | "service";
   handle: string | null;
   display_name: string;
-  /** per-principal plugin fetch allowlist (comma list or "*"); null -> global PLUGIN_FETCH_ALLOW */
+  /** per-principal allowlist for runner-side egress (MCP servers); comma list or "*"; null -> global PLUGIN_FETCH_ALLOW */
   fetch_allow?: string | null;
   created_at: string;
 }
@@ -151,11 +151,6 @@ export interface EnvironmentResource {
   worker_key?: string | null;
   /** docker network for sandboxes: "none" (default, no egress) or "bridge" (internet). e2b always has egress. */
   network: "none" | "bridge";
-  /**
-   * Where plugin code runs. "runner": a permission-restricted process on the runner (no fs/net of its
-   * own). "sandbox": inside the leased sandbox — plugins use fs/net directly, confined by the sandbox.
-   */
-  plugin_host: "runner" | "sandbox";
   /** default workspace spec for sessions created in this env (may be overridden per session) */
   workspace: WorkspaceSpec;
   created_at: string;
@@ -206,8 +201,8 @@ export interface Sandbox {
   exec(cmd: string, opts?: ExecOptions): AsyncIterable<ExecChunk>;
   readFile(path: string): Promise<Uint8Array>;
   writeFile(path: string, data: Uint8Array): Promise<void>;
-  /** Long-lived process with stdin (used to run a plugin host inside the sandbox). Optional per provider. */
-  spawn?(cmd: string, opts?: { cwd?: string; env?: Record<string, string> }): Promise<SandboxProcess>;
+  /** Long-lived process with stdin (runs the plugin host inside the sandbox). */
+  spawn(cmd: string, opts?: { cwd?: string; env?: Record<string, string> }): Promise<SandboxProcess>;
 }
 export interface SandboxProcess {
   write(data: string): void;

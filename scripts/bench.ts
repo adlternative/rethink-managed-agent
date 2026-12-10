@@ -126,8 +126,8 @@ async function pureGroup(): Promise<void> {
   } finally { await rm(dir, { recursive: true, force: true }); }
 
   // Plugin host: hook.emit round trip through the child process.
-  const { PluginHost } = await import("../src/plugins/client.ts");
-  const host = await PluginHost.start([{ dir: path.join(ROOT, "plugins/safety-net"), source: "bench", name: "safety-net", kind: "pma", plugins: ["index.ts"], skills: [], prompts: [] } as any], { agentId: "agent_bench", repoRoot: ROOT });
+  const { startLocalHost } = await import("../test/fixtures/local-host.ts");
+  const host = await startLocalHost([{ dir: path.join(ROOT, "plugins/safety-net"), source: "bench", name: "safety-net", kind: "pma", plugins: ["index.ts"], skills: [], prompts: [] } as any], "agent_bench");
   try {
     const info = { sessionId: "sess_b", agentId: "agent_bench", workspaceId: "ws" };
     host.attach(info, {} as any);

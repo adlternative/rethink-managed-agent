@@ -3,6 +3,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { PluginHost, type Capabilities } from "../src/plugins/client.ts";
+import { startLocalHost } from "./fixtures/local-host.ts";
 import type { PackageManifest } from "../src/plugins/api.ts";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
@@ -29,7 +30,7 @@ function fakeCaps(label: string) {
 let host: PluginHost;
 const main = fakeCaps("A");
 beforeAll(async () => {
-  host = await PluginHost.start([pkg(FIX("plugins-sandbox-merge-a")), pkg(FIX("plugins-sandbox-merge-b")), pkg(FIX("plugins-sandbox-merge-c"))], { agentId: "agent_m", repoRoot: ROOT });
+  host = await startLocalHost([pkg(FIX("plugins-sandbox-merge-a")), pkg(FIX("plugins-sandbox-merge-b")), pkg(FIX("plugins-sandbox-merge-c"))], "agent_m");
   host.attach(sessA, main.caps);
 }, 30_000);
 afterAll(() => host?.stop());

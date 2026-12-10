@@ -34,10 +34,9 @@ import type {
   MemoryMount,
   SkillRef,
 } from "../shared/types.ts";
-import { confirmationCallId } from "../shared/types.ts";
+import { confirmationCallId, type Sandbox } from "../shared/types.ts";
 import type { PackageManifest, PromptTemplate, Skill } from "../plugins/api.ts";
 import { PluginHost, type Capabilities } from "../plugins/client.ts";
-import type { HostBundle } from "../plugins/bundle.ts";
 import type { SessionInfo } from "../plugins/protocol.ts";
 import { foldEvents, settledAfterLastMessage, toContentBlocks, userContentFromBlocks, type FoldFiles } from "./fold.ts";
 import { mountMemories, syncMemoriesBack, writeAttachments, type Mounted } from "./mounts.ts";
@@ -56,15 +55,13 @@ export interface SteerMessage {
   content: ContentBlock[];
 }
 
-/** Plugins resolved for an agent: package content plus lazy host factories for either placement. */
+/** Plugins resolved for an agent: package content plus how to start their host inside a sandbox. */
 export interface AgentPlugins {
   manifests: PackageManifest[];
   skills: Skill[];
   prompts: PromptTemplate[];
-  /** Shared, long-lived host on the runner (permission-restricted). */
-  runnerHost(): Promise<PluginHost>;
-  /** Bundle for starting a host inside a sandbox. */
-  bundle(): Promise<HostBundle>;
+  /** Start the plugin host inside `sandbox` (uploads the bundle on first use). One host per run. */
+  startHost(sandbox: Sandbox): Promise<PluginHost>;
 }
 
 /** Everything runSession needs from the outside world; no DB/Redis code lives here. */
@@ -91,7 +88,7 @@ export interface RunDeps {
   /** Plugin host + content for this agent (cached by the runner). */
   pluginsFor(agent: SessionResource["agent"]): Promise<AgentPlugins>;
   pluginStore: { get(scope: string, owner: string, key: string): Promise<unknown>; set(scope: string, owner: string, key: string, value: unknown): Promise<void> };
-  /** The owning principal's plugin fetch allowlist (comma list or "*"); null/absent -> deployment default. */
+  /** The owning principal's fetch allowlist for runner-side egress (MCP servers); comma list or "*"; null/absent -> deployment default. */
   principalFetchAllow?(ownerId: string): Promise<string | null>;
   /** Decrypt the session's vault secrets into an env map injected into its sandboxes. */
   vaultSecrets?(session: SessionResource): Promise<Record<string, string>>;
@@ -319,19 +316,6 @@ function skillTool(skills: Skill[], prompts: PromptTemplate[]): AgentTool | null
   };
 }
 
-/** fetch that re-checks the allowlist on every redirect hop (an allowed host must not bounce a request to an internal address). */
-async function allowlistedFetch(url: string, init: RequestInit, allow: string[]): Promise<Response> {
-  for (let hop = 0; ; hop++) {
-    if (!isAllowedUrl(url, allow)) throw new Error(`fetch blocked by the principal's fetch allowlist: ${url}`);
-    const r = await globalThis.fetch(url, { ...init, redirect: "manual" });
-    const location = r.status >= 300 && r.status < 400 ? r.headers.get("location") : null;
-    if (!location) return r;
-    if (hop >= 5) throw new Error(`fetch: too many redirects from ${url}`);
-    url = new URL(location, url).toString();
-    if (r.status === 303 || ((r.status === 301 || r.status === 302) && init.method && init.method !== "GET" && init.method !== "HEAD")) init = { ...init, method: "GET", body: undefined };
-  }
-}
-
 function isAllowedUrl(url: string, allow: string[]): boolean {
   if (allow.includes("*")) return true;
   let host: string;
@@ -397,6 +381,8 @@ export async function runSession(sessionId: SessionId, deps: RunDeps): Promise<R
       let h = held.get(key);
       if (!h) { h = { lease: null, acquiring: null }; held.set(key, h); }
       const slot = h;
+      // A sandbox_acquired hook may call back into the environment being acquired.
+      if (slot.lease) return slot.lease.sandbox;
       slot.acquiring ??= deps
         .sandboxFor(e.environment.provider)
         .acquire({ owner_id: session.owner_id, environmentId: e.environment.id, containerKey: `${session.owner_id}/${session.container_group}/${e.environment.id}`, workspaceId: e.workspace.id, workspaceRef: e.workspace.ref, image: e.environment.image, network: e.environment.network, affinity: e.workspace.id, secrets: runSecrets })
@@ -431,7 +417,6 @@ export async function runSession(sessionId: SessionId, deps: RunDeps): Promise<R
   let memoryStores: Mounted[] = [];
   let host: PluginHost | null = null;
   const hostRef: { current: PluginHost | null } = { current: null };
-  let ownHost = false; // sandbox-hosted: started for this run, stopped with it
   let turnEndedByTool = false; // report_to_parent(question) ends the turn by aborting: that is end_turn, not an interrupt
 
   try {
@@ -518,18 +503,16 @@ export async function runSession(sessionId: SessionId, deps: RunDeps): Promise<R
       return c;
     };
     if (plugins.manifests.length > 0) {
-      if (environment.plugin_host === "sandbox" && environment.provider !== "local") {
-        // Plugins live in the sandbox: lease it now (the host needs a process to run in).
-        const sb = await ctx.sandbox("main");
-        host = await PluginHost.startInSandbox(sb, await plugins.bundle(), { agentId: session.agent.id });
-        ownHost = true;
-        for (const w of host.warnings) console.warn(`[plugins ${sessionId}] ${w}`);
-      } else {
-        if (environment.plugin_host === "sandbox") console.warn(`[plugins ${sessionId}] plugin_host=sandbox ignored for the local provider (no isolation); using the runner host`);
-        host = await plugins.runnerHost();
-      }
+      // Plugin code runs in the sandbox, never on the runner: lease it now (hooks fire before the
+      // first model request, so a session with plugins cannot lease lazily).
+      const sb = await ctx.sandbox("main");
+      if (sb.provider === "local") console.warn(`[plugins ${sessionId}] the local provider does not isolate: plugin code runs as the runner's user (development only)`);
+      host = await plugins.startHost(sb);
+      for (const w of host.warnings) console.warn(`[plugins ${sessionId}] ${w}`);
     }
     hostRef.current = host;
+    // The main sandbox was leased before the host existed, so its sandbox_acquired hook is delivered here.
+    const mainLease = host ? held.get("main")?.lease : null;
 
     // Skill resources (DB) join package skills; memories and document attachments need the main
     // sandbox, so they force an early lease when present.
@@ -544,7 +527,7 @@ export async function runSession(sessionId: SessionId, deps: RunDeps): Promise<R
     // ---- capabilities plugins may call back into (all scoped to this session) ----
     // Plugin store owner per scope: per-agent (default), per-workspace, or per-principal (tenant-wide).
     const storeOwner = (scope: string) => (scope === "workspace" ? workspace.id : scope === "principal" ? session.owner_id : session.agent.id);
-    // Plugin fetch allowlist: the owning principal's policy if set, else the deployment default.
+    // Runner-side egress allowlist (MCP servers): the owning principal's policy if set, else the deployment default.
     const fetchAllow = ((await deps.principalFetchAllow?.(session.owner_id)) ?? env.PLUGIN_FETCH_ALLOW).split(",").map((s) => s.trim()).filter(Boolean);
     const caps: Capabilities = {
       sandboxEnvs: () => [...envs.keys()],
@@ -615,12 +598,6 @@ export async function runSession(sessionId: SessionId, deps: RunDeps): Promise<R
         }, abort.signal, deps.models.streamSimple.bind(deps.models));
         return last;
       },
-      async fetch(url, init) {
-        const r = await allowlistedFetch(url, { method: init.method, headers: init.headers, body: init.body, signal: AbortSignal.any([abort.signal, AbortSignal.timeout(30_000)]) }, fetchAllow);
-        const headers: Record<string, string> = {};
-        r.headers.forEach((v, k) => { headers[k] = v; });
-        return { status: r.status, headers, body: truncateOutput(await r.text(), 200_000) };
-      },
       log: (args) => console.log(`[plugin ${sessionId}]`, ...args),
       // ---- multi-agent: children as handles ----
       agentsSpawn: async (task, o) => {
@@ -666,7 +643,18 @@ export async function runSession(sessionId: SessionId, deps: RunDeps): Promise<R
       sessionInterrupt: async () => { stopReason = "interrupted"; abort.abort(); },
     };
     detachPlugins = host?.attach(info, caps) ?? null;
+    if (host && mainLease) await host.emit(info, { type: "sandbox_acquired", sandboxId: mainLease.sandbox.id, provider: mainLease.sandbox.provider, env: "main", origin: mainLease.origin });
 
+    // Only the builtin definitions declare env routing. Never infer it from arbitrary plugin arguments.
+    const toolInvocation = (name: string, input: unknown) => {
+      if (!["bash", "read", "write", "edit"].includes(name) || !builtinTools.some((t) => t.name === name)) return { executionEnv: "main" };
+      const value = input && typeof input === "object" ? (input as Record<string, unknown>).env : undefined;
+      if (value !== undefined && typeof value !== "string") throw new Error("tool environment must be a string");
+      const key = value === undefined ? "main" : value;
+      const e = envs.get(key);
+      if (!e) throw new Error(`no environment ${JSON.stringify(key)} attached to this session (have: ${[...envs.keys()].join(", ")})`);
+      return { executionEnv: "main", target: { env: key, workspaceId: e.workspace.id, sandboxId: held.get(key)?.lease?.sandbox.id } };
+    };
     const tools: AgentTool[] = [];
     activeTools = tools; // setActiveTools narrows this; prepareNextTurn feeds it to the next turn
     // Tool names must be unique for the model: a later tool with a taken name is skipped with a note.
@@ -774,7 +762,16 @@ export async function runSession(sessionId: SessionId, deps: RunDeps): Promise<R
         return out;
       },
       beforeToolCall: async ({ toolCall, args }) => {
-        const r = await host?.emit(info, { type: "tool_call", toolName: toolCall.name, toolCallId: toolCall.id, input: args });
+        let invocation;
+        try { invocation = toolInvocation(toolCall.name, args); }
+        catch (e) { return { block: true, reason: (e as Error).message }; }
+        const r = await host?.emit(info, { type: "tool_call", toolName: toolCall.name, toolCallId: toolCall.id, input: args, invocation });
+        // Routing is fixed before policy: a hook may not switch the hand it just inspected.
+        if (r?.input !== undefined && invocation.target) {
+          try {
+            if (toolInvocation(toolCall.name, r.input).target?.env !== invocation.target.env) return { block: true, reason: "plugin input rewrite cannot change the tool target environment" };
+          } catch (e) { return { block: true, reason: (e as Error).message }; }
+        }
         if (r?.block) return { block: true, reason: r.reason ?? `blocked by plugin` };
         // pi-agent-core validates args before this hook and passes the object by reference:
         // mutate it in place so a rewritten input reaches the tool.
@@ -787,7 +784,10 @@ export async function runSession(sessionId: SessionId, deps: RunDeps): Promise<R
       afterToolCall: async ({ toolCall, args, result, isError }) => {
         // The hook sees and may rewrite the full structured result (text + inline image blocks), not
         // a flattened string; text round-trips into the persisted event, images reach the model.
-        const r = await host?.emit(info, { type: "tool_result", toolName: toolCall.name, toolCallId: toolCall.id, input: args, content: result.content, isError });
+        let invocation;
+        try { invocation = toolInvocation(toolCall.name, args); }
+        catch { invocation = { executionEnv: "main" }; } // a refused, invalid target was never executed
+        const r = await host?.emit(info, { type: "tool_result", toolName: toolCall.name, toolCallId: toolCall.id, input: args, content: result.content, isError, invocation });
         if (!r || (r.content === undefined && r.isError === undefined)) return undefined;
         return { content: r.content, isError: r.isError };
       },
@@ -898,11 +898,10 @@ export async function runSession(sessionId: SessionId, deps: RunDeps): Promise<R
     clearTimeout(wallClock);
     await unsubscribe();
     await host?.emit(info, { type: "session_end", sessionId, stopReason, turns }).catch(() => {});
-    detachPlugins?.();
-    if (ownHost) host?.stop();
     if (stopReason === "error" && abort.signal.aborted) {
       await emit({ type: "session.error", error: { type: "run_timeout", message: `run exceeded RUN_TIMEOUT_MS (${env.RUN_TIMEOUT_MS})` } });
     }
+    try {
     // Every environment that leased a sandbox: capture its workspace, then release. An acquire
     // still in flight when the loop ended must be awaited so its lease gets released too.
     for (const [key, slot] of held) {
@@ -934,6 +933,10 @@ export async function runSession(sessionId: SessionId, deps: RunDeps): Promise<R
         await emit({ type: "sandbox.released", sandbox_id: lease.sandbox.id, env: key });
         await hostRef.current?.emit(info, { type: "sandbox_released", sandboxId: lease.sandbox.id, provider: lease.sandbox.provider, env: key }).catch(() => {});
       }
+    }
+    } finally {
+      detachPlugins?.();
+      hostRef.current?.stop(); // after the release hooks; never left running in the sandbox, whatever failed above
     }
   }
   // Stragglers (user messages steered after the last pop) are detected by seq inside finishRun;

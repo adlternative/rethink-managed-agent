@@ -463,7 +463,7 @@ function App({ opts }: { opts: TuiOptions }) {
           // the same shape as /model. Nothing is attached to a saved agent either way.
           if (!session) {
             const { data } = (await apiGet(`/plugins${isSearch && source0 ? `?q=${encodeURIComponent(source0)}` : ""}`)) as { data: PluginInfo[] };
-            const usable = data.filter((p) => p.allowed.runner || p.allowed.sandbox);
+            const usable = data.filter((p) => p.allowed);
             const chosen = (list: string[]) => list.length ? `\n\nchosen for the next session:\n${list.map((p) => `  ${p}`).join("\n")}` : "";
             if (op === "remove" || op === "rm") {
               if (!source0) return sys("usage: /plugins remove <source>");
@@ -493,7 +493,7 @@ function App({ opts }: { opts: TuiOptions }) {
             const q = isSearch ? source0 : "";
             const { data } = (await apiGet(`/plugins${q ? `?q=${encodeURIComponent(q)}` : ""}`)) as { data: PluginInfo[] };
             const attached = new Set(session.agent.packages ?? []);
-            const items = data.filter((p) => p.allowed.runner || p.allowed.sandbox).map((p) => ({
+            const items = data.filter((p) => p.allowed).map((p) => ({
               id: p.source,
               label: `${p.name}${attached.has(p.source) ? "  (attached)" : ""}`,
               hint: p.description.slice(0, 90),
@@ -524,7 +524,7 @@ function App({ opts }: { opts: TuiOptions }) {
           const s = (await apiGet(`/sessions/${session.id}`)) as Session;
           const list = s.agent.packages ?? [];
           const { data } = (await apiGet("/plugins")) as { data: PluginInfo[] };
-          const available = data.filter((p) => (p.allowed.runner || p.allowed.sandbox) && !list.includes(p.source));
+          const available = data.filter((p) => p.allowed && !list.includes(p.source));
           sys([
             list.length ? `plugins on this session:\n${list.map((p) => `  ${p}`).join("\n")}` : "no plugins on this session",
             available.length ? `\navailable here (/plugins add to pick one, /plugins <query> to search):\n${available.map((p) => `  ${p.name.padEnd(12)} ${p.description.slice(0, 70)}`).join("\n")}` : "",

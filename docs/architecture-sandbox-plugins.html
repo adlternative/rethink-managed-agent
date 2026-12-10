@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rethink managed agent · 整体架构(插件在沙箱内执行)</title>
+<style>
+  :root {
+    --bg: #fafaf8; --fg: #1c1c1a; --muted: #6b6b66; --line: #c9c9c2; --card: #ffffff;
+    --l1: #eef3fb; --l1b: #9db6dd; --l2: #f3f0fa; --l2b: #b3a3dc; --l3: #fdf3ec; --l3b: #e0976a;
+    --hot: #c2410c; --hotbg: #fff7f0; --arrow: #44443f;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #161614; --fg: #ecece7; --muted: #a3a39c; --line: #45453f; --card: #201f1d;
+      --l1: #1a2231; --l1b: #49628c; --l2: #221d31; --l2b: #6a5b98; --l3: #2b1f17; --l3b: #a8683f;
+      --hot: #fb923c; --hotbg: #33221a; --arrow: #c9c9c2;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 32px 24px 56px; background: var(--bg); color: var(--fg);
+         font: 15px/1.6 -apple-system, "PingFang SC", "Helvetica Neue", "Noto Sans SC", sans-serif; }
+  main { max-width: 1240px; margin: 0 auto; }
+  h1 { font-size: 24px; margin: 0 0 6px; }
+  h2 { font-size: 17px; margin: 36px 0 12px; }
+  p.lead { margin: 0 0 20px; color: var(--muted); max-width: 70ch; }
+  .scroll { overflow-x: auto; }
+  svg { display: block; min-width: 980px; width: 100%; height: auto; }
+  svg text { fill: var(--fg); font-family: inherit; }
+  .t-layer { font-size: 15px; font-weight: 600; }
+  .t-sub { font-size: 11.5px; fill: var(--muted); }
+  .t-box { font-size: 13px; font-weight: 600; }
+  .t-det { font-size: 11.5px; fill: var(--muted); }
+  .t-mono { font-size: 11px; font-family: ui-monospace, "SF Mono", Menlo, monospace; fill: var(--muted); }
+  .box { fill: var(--card); stroke: var(--line); }
+  .arrow { stroke: var(--arrow); stroke-width: 1.5; fill: none; marker-end: url(#ah); }
+  .num circle { fill: var(--fg); }
+  .num text { fill: var(--bg); font-size: 11.5px; font-weight: 700; text-anchor: middle; }
+  ol.legend { margin: 0; padding: 0; list-style: none; display: grid; gap: 8px 28px;
+              grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); }
+  ol.legend li { display: flex; gap: 10px; align-items: baseline; }
+  ol.legend b { flex: none; width: 22px; height: 22px; border-radius: 50%; background: var(--fg); color: var(--bg);
+                font-size: 12px; display: inline-flex; align-items: center; justify-content: center; }
+  code { font: 12.5px ui-monospace, "SF Mono", Menlo, monospace; }
+  .flow { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .chip { border: 1px solid var(--line); background: var(--card); border-radius: 6px; padding: 3px 9px; font-size: 13px; white-space: nowrap; }
+  .chip.hook { border-color: var(--l3b); background: var(--hotbg); font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12.5px; }
+  .chip.sb { border-color: var(--l3b); }
+  .sep { color: var(--muted); }
+  .turn { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; border: 1px dashed var(--line); border-radius: 8px; padding: 6px 8px; }
+  .turn > span.lbl { font-size: 12px; color: var(--muted); }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; }
+  th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-weight: 600; color: var(--muted); font-size: 13px; }
+  .key { display: flex; gap: 18px; flex-wrap: wrap; font-size: 13px; color: var(--muted); margin-top: 10px; }
+  .key i { display: inline-block; width: 22px; height: 12px; vertical-align: -1px; margin-right: 6px; border-radius: 3px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>rethink managed agent · 整体架构</h1>
+  <p class="lead">三层:控制面、大脑(runner)、手(沙箱)。插件代码(hook、tool、command)只在沙箱内的 plugin host 进程里执行,runner 只负责派发事件和提供 <code>ctx</code> 能力。</p>
+
+  <div class="scroll">
+  <svg viewBox="0 0 1240 590" role="img" aria-label="整体架构图">
+    <defs>
+      <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="var(--arrow)"/>
+      </marker>
+    </defs>
+
+    <!-- clients -->
+    <rect x="20" y="60" width="150" height="250" rx="10" fill="none" stroke="var(--line)"/>
+    <text x="36" y="86" class="t-layer">客户端</text>
+    <rect x="34" y="100" width="122" height="54" rx="6" class="box"/>
+    <text x="46" y="122" class="t-box">pma CLI / TUI</text>
+    <text x="46" y="140" class="t-det">终端客户端</text>
+    <rect x="34" y="166" width="122" height="54" rx="6" class="box"/>
+    <text x="46" y="188" class="t-box">HTTP API</text>
+    <text x="46" y="206" class="t-det">/v1/sessions …</text>
+    <rect x="34" y="232" width="122" height="64" rx="6" class="box"/>
+    <text x="46" y="254" class="t-box">兼容 SDK</text>
+    <text x="46" y="272" class="t-det">OpenAI Agents</text>
+    <text x="46" y="287" class="t-det">Claude Managed</text>
+
+    <!-- layer 1 -->
+    <rect x="210" y="60" width="300" height="430" rx="10" fill="var(--l1)" stroke="var(--l1b)"/>
+    <text x="228" y="86" class="t-layer">1 · 控制面</text>
+    <text x="330" y="86" class="t-sub">src/api · src/infra</text>
+    <rect x="230" y="100" width="260" height="70" rx="6" class="box"/>
+    <text x="244" y="124" class="t-box">API 服务(hono)</text>
+    <text x="244" y="143" class="t-det">agents / environments / sessions / events</text>
+    <text x="244" y="159" class="t-det">鉴权、多租户、SSE 事件流</text>
+    <rect x="230" y="190" width="260" height="104" rx="6" class="box"/>
+    <text x="244" y="214" class="t-box">Postgres</text>
+    <text x="244" y="233" class="t-det">events:只追加的事件日志(唯一事实来源)</text>
+    <text x="244" y="249" class="t-det">sessions / workspaces / sandboxes 租约</text>
+    <text x="244" y="265" class="t-det">plugin_store:插件的持久化 KV</text>
+    <text x="244" y="281" class="t-det">providers / vaults:模型与密钥</text>
+    <rect x="230" y="314" width="260" height="70" rx="6" class="box"/>
+    <text x="244" y="338" class="t-box">队列与总线</text>
+    <text x="244" y="357" class="t-det">Redis 或 Postgres</text>
+    <text x="244" y="373" class="t-det">RunJob · steer · interrupt · 流式增量</text>
+    <rect x="230" y="404" width="260" height="62" rx="6" class="box"/>
+    <text x="244" y="428" class="t-box">Blob 存储</text>
+    <text x="244" y="447" class="t-det">文件、记忆快照(S3 / 本地目录)</text>
+
+    <!-- layer 2 -->
+    <rect x="550" y="60" width="300" height="430" rx="10" fill="var(--l2)" stroke="var(--l2b)"/>
+    <text x="568" y="86" class="t-layer">2 · 大脑(runner)</text>
+    <text x="712" y="86" class="t-sub">runner · harness</text>
+    <rect x="570" y="100" width="260" height="90" rx="6" class="box"/>
+    <text x="584" y="124" class="t-box">agent loop(run-turn.ts)</text>
+    <text x="584" y="143" class="t-det">折叠事件 → 请求模型 → 派发工具 → 落事件</text>
+    <text x="584" y="159" class="t-det">压缩、重试、steer、interrupt</text>
+    <text x="584" y="175" class="t-det">内置工具:bash / read / write / edit</text>
+    <rect x="570" y="204" width="260" height="54" rx="6" class="box"/>
+    <text x="584" y="227" class="t-box">hook 派发点</text>
+    <text x="584" y="245" class="t-det">把事件发给 host,应用类型化的返回值</text>
+    <rect x="570" y="272" width="260" height="62" rx="6" class="box"/>
+    <text x="584" y="295" class="t-box">ctx 能力服务(按会话限定范围)</text>
+    <text x="584" y="314" class="t-mono">store·model·events·agents·session</text>
+    <rect x="570" y="348" width="260" height="54" rx="6" class="box"/>
+    <text x="584" y="371" class="t-box">插件安装与打包</text>
+    <text x="584" y="389" class="t-det">只打 bundle,不 import 插件代码</text>
+    <rect x="570" y="416" width="260" height="54" rx="6" class="box"/>
+    <text x="584" y="439" class="t-box">SandboxManager</text>
+    <text x="584" y="457" class="t-det">租约、复用、回收、capture 工作区</text>
+
+    <!-- model -->
+    <rect x="570" y="524" width="260" height="46" rx="6" class="box"/>
+    <text x="584" y="545" class="t-box">模型提供方</text>
+    <text x="584" y="561" class="t-det">密钥只在 runner,不进沙箱</text>
+
+    <!-- layer 3 -->
+    <rect x="930" y="60" width="290" height="430" rx="10" fill="var(--l3)" stroke="var(--hot)" stroke-width="1.5" stroke-dasharray="7 4"/>
+    <text x="948" y="86" class="t-layer">3 · 手(沙箱)</text>
+    <text x="1058" y="86" class="t-sub">第三方代码的唯一边界</text>
+    <rect x="948" y="100" width="254" height="70" rx="6" class="box"/>
+    <text x="962" y="124" class="t-box">工作区 /workspace</text>
+    <text x="962" y="143" class="t-det">git / 目录 / 空;run 结束时 capture</text>
+    <text x="962" y="159" class="t-det">内置工具的命令在这里执行</text>
+    <rect x="948" y="186" width="254" height="212" rx="6" fill="var(--hotbg)" stroke="var(--hot)" stroke-width="1.5"/>
+    <text x="962" y="210" class="t-box">plugin host 进程(每次 run 一个)</text>
+    <text x="962" y="228" class="t-mono">/tmp/pma-host/&lt;hash&gt;/…/host.ts</text>
+    <rect x="962" y="242" width="70" height="30" rx="5" class="box"/>
+    <text x="997" y="262" class="t-box" text-anchor="middle">hooks</text>
+    <rect x="1040" y="242" width="70" height="30" rx="5" class="box"/>
+    <text x="1075" y="262" class="t-box" text-anchor="middle">tools</text>
+    <rect x="1118" y="242" width="76" height="30" rx="5" class="box"/>
+    <text x="1156" y="262" class="t-det" text-anchor="middle" style="font-weight:600;fill:var(--fg)">commands</text>
+    <text x="962" y="296" class="t-det">插件包按注册顺序加载,hook 像中间件叠加</text>
+    <text x="962" y="316" class="t-det">可直接用 fs · child_process · net</text>
+    <text x="962" y="336" class="t-det">ctx.fetch 在这里发出,走沙箱的网络</text>
+    <text x="962" y="356" class="t-det">内存状态只活一个 run</text>
+    <text x="962" y="382" class="t-mono">需要 node ≥ 22.18</text>
+    <rect x="948" y="414" width="254" height="56" rx="6" class="box"/>
+    <text x="962" y="437" class="t-box">network: none | bridge</text>
+    <text x="962" y="455" class="t-det">插件出网的唯一策略,默认 none</text>
+
+    <!-- providers -->
+    <rect x="930" y="524" width="290" height="46" rx="6" class="box"/>
+    <text x="944" y="545" class="t-box">provider:docker · e2b · byoc · local</text>
+    <text x="944" y="561" class="t-det">local 不隔离,仅开发用</text>
+
+    <!-- arrows -->
+    <path class="arrow" d="M170 135 H228"/>
+    <path class="arrow" d="M490 349 H524 V132 H568"/>
+    <path class="arrow" d="M570 168 H538 V240 H492"/>
+    <path class="arrow" d="M830 135 H946"/>
+    <path class="arrow" d="M830 231 H946"/>
+    <path class="arrow" d="M948 303 H832"/>
+    <path class="arrow" d="M830 375 H946"/>
+    <path class="arrow" d="M700 490 V522"/>
+
+    <g class="num"><circle cx="199" cy="135" r="10"/><text x="199" y="139">1</text></g>
+    <g class="num"><circle cx="524" cy="300" r="10"/><text x="524" y="304">2</text></g>
+    <g class="num"><circle cx="538" cy="204" r="10"/><text x="538" y="208">3</text></g>
+    <g class="num"><circle cx="889" cy="375" r="10"/><text x="889" y="379">4</text></g>
+    <g class="num"><circle cx="889" cy="231" r="10"/><text x="889" y="235">5</text></g>
+    <g class="num"><circle cx="889" cy="303" r="10"/><text x="889" y="307">6</text></g>
+    <g class="num"><circle cx="700" cy="506" r="10"/><text x="700" y="510">7</text></g>
+    <g class="num"><circle cx="889" cy="135" r="10"/><text x="889" y="139">8</text></g>
+  </svg>
+  </div>
+
+  <div class="key">
+    <span><i style="background:var(--l1);border:1px solid var(--l1b)"></i>运营方的控制面</span>
+    <span><i style="background:var(--l2);border:1px solid var(--l2b)"></i>runner:持有模型密钥和数据库连接</span>
+    <span><i style="background:var(--l3);border:1.5px dashed var(--hot)"></i>沙箱:插件代码只在这条虚线内运行</span>
+  </div>
+
+  <h2>连线说明</h2>
+  <ol class="legend">
+    <li><b>1</b><span>客户端发消息、读事件流(SSE)。</span></li>
+    <li><b>2</b><span>API 把 <code>RunJob</code> 入队,runner 认领后开始一次 run。</span></li>
+    <li><b>3</b><span>runner 读写事件日志;会话状态就是事件的折叠结果。</span></li>
+    <li><b>4</b><span>有插件的会话在 run 开始就租主沙箱,上传 bundle(已存在则跳过),<code>spawn</code> 出 host。</span></li>
+    <li><b>5</b><span>runner → host:<code>hook.emit</code> / <code>tool.execute</code> / <code>command.run</code>,走 stdio 上的 JSON-RPC。</span></li>
+    <li><b>6</b><span>host → runner:<code>ctx.store</code> / <code>model</code> / <code>events</code> / <code>agents</code> / <code>session</code>,runner 按会话和所有者限定范围。</span></li>
+    <li><b>7</b><span>runner 调模型;<code>ctx.model.complete</code> 也从这里出去。</span></li>
+    <li><b>8</b><span>内置工具和 <code>ctx.sandbox.*</code> 通过 provider 在沙箱里执行命令、读写文件。</span></li>
+  </ol>
+
+  <h2>一次 run 里 hook 的触发顺序</h2>
+  <div class="flow">
+    <span class="chip">认领 run</span><span class="sep">→</span>
+    <span class="chip sb">租沙箱,启动 host</span><span class="sep">→</span>
+    <span class="chip hook">sandbox_acquired</span><span class="sep">→</span>
+    <span class="chip hook">session_start</span><span class="sep">→</span>
+    <span class="chip hook">input</span><span class="sep">→</span>
+    <span class="chip hook">before_agent_start</span><span class="sep">→</span>
+    <span class="turn">
+      <span class="lbl">每一轮</span>
+      <span class="chip hook">turn_start</span><span class="sep">→</span>
+      <span class="chip hook">context</span><span class="sep">→</span>
+      <span class="chip hook">model_request_start</span><span class="sep">→</span>
+      <span class="chip">模型</span><span class="sep">→</span>
+      <span class="chip hook">model_request_end</span><span class="sep">→</span>
+      <span class="chip hook">message_end</span><span class="sep">→</span>
+      <span class="chip hook">tool_call</span><span class="sep">→</span>
+      <span class="chip">工具执行</span><span class="sep">→</span>
+      <span class="chip hook">tool_result</span><span class="sep">→</span>
+      <span class="chip hook">turn_end</span>
+    </span>
+    <span class="sep">→</span>
+    <span class="chip hook">session_end</span><span class="sep">→</span>
+    <span class="chip">capture 工作区</span><span class="sep">→</span>
+    <span class="chip hook">workspace_captured</span><span class="sep">→</span>
+    <span class="chip hook">sandbox_released</span><span class="sep">→</span>
+    <span class="chip sb">停 host,释放沙箱</span>
+  </div>
+  <p class="lead" style="margin-top:10px">橙色是 hook,全部在沙箱内的 host 里执行。<code>before_compact</code> / <code>after_compact</code> 在上下文接近上限时插入,<code>error</code> 在 run 失败时触发。</p>
+
+  <h2>什么在哪里执行</h2>
+  <table>
+    <thead><tr><th>东西</th><th>执行位置</th><th>原因</th></tr></thead>
+    <tbody>
+      <tr><td>hook、插件 tool、插件 command</td><td>沙箱内的 host</td><td>第三方代码不进入持有密钥的进程</td></tr>
+      <tr><td>插件自己的 fs / 子进程 / 网络,<code>ctx.fetch</code></td><td>沙箱内</td><td>沙箱就是边界,出网由环境的 <code>network</code> 决定</td></tr>
+      <tr><td><code>ctx.store</code> / <code>model</code> / <code>events</code> / <code>agents</code> / <code>session</code></td><td>runner(RPC)</td><td>需要数据库、模型密钥或其他会话</td></tr>
+      <tr><td><code>ctx.sandbox.*</code>,内置工具</td><td>runner 发起,沙箱执行</td><td>可以指向会话挂载的其他环境</td></tr>
+      <tr><td>agent loop、压缩切点、事件落库</td><td>runner</td><td>循环骨架归平台,插件只在类型化的决策点介入</td></tr>
+      <tr><td>插件包的安装与打 bundle</td><td>runner</td><td>只读文件、不执行;由 <code>PLUGIN_ALLOW</code> 决定哪些包可装</td></tr>
+    </tbody>
+  </table>
+</main>
+</body>
+</html>

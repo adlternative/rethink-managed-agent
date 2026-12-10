@@ -3,7 +3,7 @@ import { repos } from "../../infra/db.ts";
 import type { BuiltinToolName, McpServerDecl, ModelRef } from "../../shared/types.ts";
 import { invalid, notFound, readJson } from "../errors.ts";
 import { validateSkillRefs } from "./skills.ts";
-import { disallowedEverywhere } from "../../plugins/allow.ts";
+import { disallowed } from "../../plugins/allow.ts";
 import { scope, ownerId } from "../auth.ts";
 import { isOperatorOwner } from "../../harness/models.ts";
 import type { Scope } from "../../infra/db.ts";
@@ -51,8 +51,8 @@ export function validatePackages(packages: unknown): string[] {
   }
   const relative = (packages as string[]).find((p) => !p.startsWith("npm:") && !p.startsWith("git:") && !p.startsWith("/"));
   if (relative) throw invalid(`package source ${JSON.stringify(relative)} must be npm:<pkg>, git:<url>, or an absolute path on the runner`);
-  const blocked = disallowedEverywhere(packages as string[]);
-  if (blocked.length) throw invalid(`these plugin packages are not allowed in any placement (PLUGIN_ALLOW/PLUGIN_ALLOW_SANDBOX): ${blocked.join(", ")}`);
+  const blocked = disallowed(packages as string[]);
+  if (blocked.length) throw invalid(`these plugin packages are not allowed (PLUGIN_ALLOW): ${blocked.join(", ")}`);
   return packages as string[];
 }
 

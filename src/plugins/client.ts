@@ -1,11 +1,9 @@
 /**
- * Runner side of the plugin host: spawns the sandboxed host process for an agent, exposes its tools
- * as pi-agent-core AgentTools, dispatches hooks, and serves capability calls with the session's
- * sandbox / store / model / sub-agent — the only authority plugins ever get.
+ * Runner side of the plugin host. Plugin code (hooks, tools, commands) never runs on the runner:
+ * the host is a process *inside the session's sandbox*, started per run. This side uploads the
+ * bundle, exposes the host's tools as pi-agent-core AgentTools, dispatches hooks to it, and serves
+ * the capability calls that must stay on the runner (store, model, events, sub-agents, session).
  */
-import { spawn, type ChildProcess } from "node:child_process";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { TSchema } from "typebox";
 import type { HookEvent, HookResultFor, PackageManifest } from "./api.ts";
@@ -23,7 +21,6 @@ export interface Capabilities {
   eventsGet(opts: { sessionId?: string; since?: number; limit?: number }): Promise<{ seq: number; type: string; payload: unknown }[]>;
   modelComplete(prompt: string, opts: { system?: string; maxTokens?: number }): Promise<string>;
   agentRun(task: string, opts: { system?: string; maxTurns?: number; tools?: string[]; isolated?: boolean; env?: string }): Promise<string | { report: string; patch?: string; sessionId: string }>;
-  fetch(url: string, init: { method?: string; headers?: Record<string, string>; body?: string }): Promise<{ status: number; headers: Record<string, string>; body: string }>;
   log(args: unknown[]): void;
   agentsSpawn(task: string, opts: Record<string, unknown>): Promise<{ sessionId: string; name?: string; role?: string }>;
   agentsWait(child: string, opts: { timeoutMs?: number; untilQuestion?: boolean }): Promise<unknown>;
@@ -43,21 +40,7 @@ export interface LoadedCommand { name: string; description: string; source: stri
 
 export interface LoadedTools { name: string; description: string; parameters: unknown; source: string }
 
-const HOST_ENTRY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "host.ts");
-
-function localTransport(child: ChildProcess): SandboxProcess {
-  child.stdin!.on("error", () => {}); // EPIPE after the host died: the exit handler fails the calls
-  child.stdout!.setEncoding("utf8");
-  child.stderr!.setEncoding("utf8");
-  return {
-    write: (d) => { if (child.stdin!.writable) child.stdin!.write(d); else throw new Error("plugin host stdin is closed"); },
-    end: () => { child.stdin!.end(); },
-    onStdout: (cb) => { child.stdout!.on("data", cb); },
-    onStderr: (cb) => { child.stderr!.on("data", cb); },
-    onExit: (cb) => { child.on("exit", (code, sig) => cb(code ?? (sig ? 137 : null))); },
-    kill: () => { child.stdin?.end(); setTimeout(() => child.kill("SIGKILL"), 2000).unref(); },
-  };
-}
+const LOAD_TIMEOUT_MS = 60_000;
 
 export class PluginHost {
   private proc: SandboxProcess;
@@ -70,25 +53,26 @@ export class PluginHost {
   public commands: LoadedCommand[] = [];
   public hooks = new Set<string>();
   public warnings: string[] = [];
-  /** "runner" (permission-restricted local process) or "sandbox" (inside the leased sandbox). */
-  public mode: "runner" | "sandbox";
 
-  private constructor(proc: SandboxProcess, mode: "runner" | "sandbox") {
+  private constructor(proc: SandboxProcess) {
     this.proc = proc;
-    this.mode = mode;
     this.rpc = new Rpc(
       (line) => proc.write(line),
       (method, params) => this.serve(method as keyof RunnerMethods, params as never),
     );
     proc.onStdout((c) => this.rpc.feed(c));
-    proc.onStderr((c) => process.stderr.write(`[plugin-host:${mode}] ${c}`));
+    proc.onStderr((c) => process.stderr.write(`[plugin-host] ${c}`));
     this.exited = new Promise((resolve) => proc.onExit((code) => { const why = `plugin host exited (${code})`; this.exitReason = why; this.rpc.abortAll(why); resolve(why); }));
   }
 
-  private static async load(host: PluginHost, packages: PackageManifest[], agentId: string): Promise<PluginHost> {
+  /** Serve a host over an already running host process (`node src/plugins/host.ts`) and load `packages` into it. */
+  static async over(proc: SandboxProcess, packages: PackageManifest[], agentId: string): Promise<PluginHost> {
+    const host = new PluginHost(proc);
     const loaded = await Promise.race([
       host.rpc.call<{ tools: LoadedTools[]; commands?: LoadedCommand[]; hooks: string[]; warnings: string[] }>("load", { packages }),
       host.exited.then((why) => { throw new Error(`${why} while loading packages for ${agentId}`); }),
+      // e.g. a BYOC worker too old to know how to spawn a process: fail the run, do not hang it
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`plugin host did not start within ${LOAD_TIMEOUT_MS}ms for ${agentId}`)), LOAD_TIMEOUT_MS).unref()),
     ]);
     host.tools = loaded.tools;
     host.commands = loaded.commands ?? [];
@@ -98,61 +82,46 @@ export class PluginHost {
   }
 
   /**
-   * Start a host inside a sandbox: upload the bundle (host sources + typebox + packages), unpack it
-   * under /tmp (outside the workspace, so captures never include it), and run it with the sandbox's
-   * own node. No permission model / lockdown: the sandbox is the boundary, and plugins may use fs
-   * and the network directly (subject to the environment's `network`).
+   * Start a host inside a sandbox: upload the bundle (host sources + typebox + packages) unless it
+   * is already unpacked there, under /tmp (outside the workspace, so captures never include it), and
+   * run it with the sandbox's own node. The sandbox is the boundary: plugins use fs and the network
+   * directly, subject to the environment's `network`.
    */
-  static async startInSandbox(sandbox: Sandbox, bundle: HostBundle, opts: { agentId: string }): Promise<PluginHost> {
+  static async start(sandbox: Sandbox, bundle: HostBundle, opts: { agentId: string }): Promise<PluginHost> {
     if (!sandbox.spawn) throw new Error(`sandbox provider ${sandbox.provider} cannot host plugins (no spawn support)`);
-    // The bundle's own dir (its manifests point there); an already-unpacked bundle is reused as is,
+    const sh = async (cmd: string): Promise<{ code: number; out: string }> => {
+      let out = ""; let code = -1;
+      for await (const c of sandbox.exec(cmd, { timeoutMs: 60_000 })) { if (c.type === "exit") code = c.code ?? -1; else out += c.data; }
+      return { code, out: out.trim() };
+    };
+    // One dir per bundle (its manifests point there); an already-unpacked bundle is reused as is,
     // since a running host may be using it. Temp names are unique so concurrent starts do not collide.
     const hostDir = bundleDir(bundle.key);
-    const nonce = Math.random().toString(36).slice(2, 10);
-    const tgz = `${hostDir}.${nonce}.tgz`;
-    // The bundle lives outside the workspace, where writeFile (workspace-confined by design) cannot
-    // reach: stream it through a process's stdin instead.
-    await new Promise<void>((resolve, reject) => {
-      sandbox.spawn!(`mkdir -p ${SANDBOX_HOST_DIR} && base64 -d > ${tgz}`).then((up) => {
-        let err = "";
-        up.onStderr((c) => { err += c; });
-        up.onExit((code) => (code === 0 ? resolve() : reject(new Error(`bundle upload failed (${code}): ${err.trim()}`))));
-        try {
-          const b64 = Buffer.from(bundle.tgz).toString("base64");
-          for (let i = 0; i < b64.length; i += 65536) up.write(b64.slice(i, i + 65536) + "\n");
-          up.end();
-        } catch (e) { reject(e); }
-      }, reject);
-    });
-    let out = "";
-    const unpack = `if [ -f ${hostDir}/src/plugins/host.ts ]; then rm -f ${tgz}; else rm -rf ${hostDir}.${nonce} && mkdir -p ${hostDir}.${nonce} && tar xzf ${tgz} -C ${hostDir}.${nonce} && rm -f ${tgz} && { mv ${hostDir}.${nonce} ${hostDir} 2>/dev/null || rm -rf ${hostDir}.${nonce}; }; fi`;
-    for await (const c of sandbox.exec(`command -v node >/dev/null || { echo "node is not installed in the sandbox image" >&2; exit 127; }; ${unpack} && node --version`, { timeoutMs: 60_000 })) {
-      if (c.type === "exit" && c.code !== 0) throw new Error(`plugin host bundle setup failed in sandbox: ${out.trim()}`);
-      if (c.data) out += c.data;
+    // host.ts and plugin .ts files run under Node's native type stripping (22.18+).
+    const probe = await sh(`command -v node >/dev/null || { echo "node is not installed in the sandbox image" >&2; exit 127; }; node -e 'const [a,b]=process.versions.node.split(".").map(Number); if (a<22||(a===22&&b<18)) { console.error("node "+process.versions.node+" in the sandbox is too old: plugins need >= 22.18"); process.exit(126) }' || exit $?; test -f ${hostDir}/src/plugins/host.ts && echo present || echo missing`);
+    if (probe.code !== 0) throw new Error(`plugin host bundle setup failed in sandbox: ${probe.out}`);
+    if (!probe.out.endsWith("present")) {
+      const nonce = Math.random().toString(36).slice(2, 10);
+      const tgz = `${hostDir}.${nonce}.tgz`;
+      // The bundle lives outside the workspace, where writeFile (workspace-confined by design) cannot
+      // reach: stream it through a process's stdin instead.
+      await new Promise<void>((resolve, reject) => {
+        sandbox.spawn!(`mkdir -p ${SANDBOX_HOST_DIR} && base64 -d > ${tgz}`).then((up) => {
+          let err = "";
+          up.onStderr((c) => { err += c; });
+          up.onExit((code) => (code === 0 ? resolve() : reject(new Error(`bundle upload failed (${code}): ${err.trim()}`))));
+          try {
+            const b64 = Buffer.from(bundle.tgz).toString("base64");
+            for (let i = 0; i < b64.length; i += 65536) up.write(b64.slice(i, i + 65536) + "\n");
+            up.end();
+          } catch (e) { reject(e); }
+        }, reject);
+      });
+      const unpack = await sh(`rm -rf ${hostDir}.${nonce} && mkdir -p ${hostDir}.${nonce} && tar xzf ${tgz} -C ${hostDir}.${nonce} && rm -f ${tgz} && { mv ${hostDir}.${nonce} ${hostDir} 2>/dev/null || rm -rf ${hostDir}.${nonce}; }`);
+      if (unpack.code !== 0) throw new Error(`plugin host bundle setup failed in sandbox: ${unpack.out}`);
     }
-    const proc = await sandbox.spawn(`exec node ${hostDir}/src/plugins/host.ts`, { env: { PMA_HOST_LOCKDOWN: "0", PMA_PLUGIN_HOST: "1" } });
-    return PluginHost.load(new PluginHost(proc, "sandbox"), bundle.manifests, opts.agentId);
-  }
-
-  /**
-   * Start a host with Node's permission model: read-only access to the package dirs and to this
-   * repo (so `tsx` and typebox resolve), no fs write, no child processes, no workers.
-   */
-  static async start(packages: PackageManifest[], opts: { agentId: string; repoRoot: string; extraReadDirs?: string[] }): Promise<PluginHost> {
-    // Read access is the minimum: the host's own sources, typebox (plugins import it for schemas),
-    // the package dirs, and any extra roots the runner names. Never the repo root: .env, the rest of
-    // src/ and node_modules stay invisible to plugins.
-    const readDirs = [...new Set([
-      path.join(opts.repoRoot, "src", "plugins"),
-      path.join(opts.repoRoot, "node_modules", "typebox"),
-      ...packages.map((p) => p.dir),
-      ...(opts.extraReadDirs ?? []),
-    ])];
-    // Node's native type stripping (22.18+) runs host.ts and plugin .ts files without tsx, which
-    // would need a cache dir and a loader worker the permission model forbids.
-    const args = ["--permission", "--no-warnings", ...readDirs.map((d) => `--allow-fs-read=${d}`), HOST_ENTRY];
-    const child = spawn(process.execPath, args, { stdio: ["pipe", "pipe", "pipe"], env: { PATH: process.env.PATH ?? "", NODE_OPTIONS: "", PMA_PLUGIN_HOST: "1" } });
-    return PluginHost.load(new PluginHost(localTransport(child), "runner"), packages, opts.agentId);
+    const proc = await sandbox.spawn(`exec node --no-warnings ${hostDir}/src/plugins/host.ts`, { env: { PMA_PLUGIN_HOST: "1" } });
+    return PluginHost.over(proc, bundle.manifests, opts.agentId);
   }
 
   /** Register the capabilities backing one session's calls; returns an unregister. */
@@ -174,7 +143,6 @@ export class PluginHost {
       case "store.set": { const p = params as RunnerMethods["store.set"]["params"]; await caps.storeSet(p.key, p.scope, p.value); return null; }
       case "model.complete": { const p = params as RunnerMethods["model.complete"]["params"]; return caps.modelComplete(p.prompt, { system: p.system, maxTokens: p.maxTokens }); }
       case "agent.run": { const p = params as RunnerMethods["agent.run"]["params"]; return caps.agentRun(p.task, { system: p.system, maxTurns: p.maxTurns, tools: p.tools, isolated: p.isolated, env: p.env }); }
-      case "fetch": { const p = params as RunnerMethods["fetch"]["params"]; return caps.fetch(p.url, { method: p.method, headers: p.headers, body: p.body }); }
       case "log": caps.log((params as RunnerMethods["log"]["params"]).args); return null;
       case "agents.spawn": { const p = params as RunnerMethods["agents.spawn"]["params"]; return caps.agentsSpawn(p.task, p.opts ?? {}); }
       case "agents.wait": { const p = params as RunnerMethods["agents.wait"]["params"]; return caps.agentsWait(p.child, { timeoutMs: p.timeoutMs, untilQuestion: p.untilQuestion }); }

@@ -3,6 +3,7 @@
 // report what happened as one JSON line prefixed with RESULT:.
 import path from "node:path";
 import { PluginHost, type Capabilities } from "../../../src/plugins/client.ts";
+import { startLocalHost } from "../local-host.ts";
 
 const ROOT = path.resolve(import.meta.dirname, "../../..");
 const scenario = process.argv[2];
@@ -24,7 +25,7 @@ const race = <T>(p: Promise<T>, ms: number) => Promise.race([p.then((v) => ({ ok
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const pkg = { dir: path.join(ROOT, "test/fixtures/plugins-sandbox-merge-a"), source: "a", name: "a", kind: "pma" as const, plugins: ["index.ts"], skills: [], prompts: [] };
-const host = await PluginHost.start([pkg], { agentId: "agent_d", repoRoot: ROOT });
+const host = await startLocalHost([pkg], "agent_d");
 host.attach(session, caps);
 const tool = (name: string) => host.agentTools(session).find((t) => t.name === name)!;
 const out: Record<string, unknown> = {};

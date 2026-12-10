@@ -96,4 +96,4 @@ rethink 在同一个引擎上讲三种方言:自己的原生 API,加上两家厂
 
 ## 插件
 
-插件是普通 npm/git/本地包,导出 `(p) => void`,在一个能力受限的独立 host 进程里加载(runner 模式用 Node `--permission` + 网络锁定;或 `plugin_host=sandbox` 让 host 跑进沙箱)。三个扩展点:`registerTool`、`registerCommand`、`on(hook)`。插件碰的一切都是中介能力 `ctx.*`(sandbox/store/model/agent/agents/fetch/session)。**审批/权限是 `tool_call` 钩子(pi 式),不进 core。** 详见 [docs/PLUGINS.md](docs/PLUGINS.md)。
+插件是普通 npm/git/本地包,导出 `(p) => void`,插件代码(hook、tool、command)一律不在 runner 上执行:每次 run 在会话的沙箱内启动一个 host 进程加载它们,沙箱就是安全边界,插件在里面可以直接用 fs 和网络。三个扩展点:`registerTool`、`registerCommand`、`on(hook)`。沙箱之外的东西(store/model/events/agent/agents/session)通过 `ctx.*` 回调 runner。**审批/权限是 `tool_call` 钩子(pi 式),不进 core。** 详见 [docs/PLUGINS.md](docs/PLUGINS.md)。

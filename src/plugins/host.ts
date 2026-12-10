@@ -1,26 +1,23 @@
 /**
- * Plugin host: a child process (one per agent) started by the runner with Node's permission model
- * (read-only fs limited to the package dirs, no child processes, no workers). It loads packages,
- * registers their tools/hooks, and serves `tool.execute` / `hook.emit` over stdio. Every capability
- * a plugin uses is a call back to the runner.
+ * Plugin host: a process inside the session's sandbox (one per run), started by the runner from the
+ * uploaded bundle. It loads packages, registers their tools/commands/hooks, and serves
+ * `tool.execute` / `command.run` / `hook.emit` over stdio. The sandbox is the security boundary:
+ * plugin code may use fs and the network directly; what it cannot reach from here (store, model,
+ * events, sub-agents, the session) is a call back to the runner.
  */
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { lockdown } from "./lockdown.ts";
 import type { CommandSpec, HookEvent, HookName, PackageManifest, PluginAPI, PluginContext, PluginFactory, ToolSpec } from "./api.ts";
 import { Rpc, type SessionInfo } from "./protocol.ts";
 import { piCompatFactory } from "./pi-compat.ts";
 
-// Runner mode: must run before the first plugin import (net/http/etc. unresolvable, fetch gone).
-// Sandbox mode (PMA_HOST_LOCKDOWN=0): the sandbox is the boundary; plugins may use fs/net directly.
-if (process.env.PMA_HOST_LOCKDOWN !== "0") lockdown();
-
 // stdout carries the RPC stream: plugin console output goes to stderr (the runner logs it) instead of corrupting it.
 for (const k of ["log", "info", "debug"] as const) console[k] = (...args: unknown[]) => console.error(...args);
-// One plugin's stray async error must not kill the host that serves every session of the agent.
+// One plugin's stray async error must not kill the host the rest of the run depends on.
 process.on("uncaughtException", (e) => console.error("[plugin host] uncaught exception in a plugin:", e));
 process.on("unhandledRejection", (e) => console.error("[plugin host] unhandled rejection in a plugin:", e));
 
+const FETCH_BODY_MAX = 200_000;
 type Handler = (event: HookEvent, ctx: PluginContext) => unknown;
 /** Hook result fields that are single-owner (first writer wins) instead of composable middleware tweaks. */
 const OVERRIDE_FIELDS: Partial<Record<HookName, string[]>> = { before_compact: ["summary", "keepRecentTokens"] };
@@ -125,7 +122,14 @@ function makeContext(session: SessionInfo, plugin = "plugin"): PluginContext {
       list: () => call("agents.list", {}) as Promise<never>,
       patch: (child) => call<string | null>("agents.patch", { child: typeof child === "string" ? child : child.sessionId }).then((r) => r ?? undefined),
     },
-    fetch: (url, init) => call("fetch", { url, ...init }),
+    // In the sandbox, with the sandbox's network (the environment's `network` setting is the policy).
+    fetch: async (url, init) => {
+      const r = await fetch(url, { method: init?.method, headers: init?.headers, body: init?.body, signal: AbortSignal.timeout(30_000) });
+      const headers: Record<string, string> = {};
+      r.headers.forEach((v, k) => { headers[k] = v; });
+      const body = await r.text();
+      return { status: r.status, headers, body: body.length > FETCH_BODY_MAX ? `${body.slice(0, FETCH_BODY_MAX)}\n[truncated ${body.length - FETCH_BODY_MAX} chars]` : body };
+    },
     log: (...args) => void call("log", { args }).catch(() => {}),
   };
 }

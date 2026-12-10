@@ -3,7 +3,7 @@
  * operations over the byoc transport and tracks which worker owns which sandbox.
  */
 import { env } from "../shared/env.ts";
-import type { ExecChunk, ExecOptions, Sandbox, SandboxHandle, SandboxId, SandboxProvider, SandboxRequest, WorkspaceRef } from "../shared/types.ts";
+import type { ExecChunk, ExecOptions, Sandbox, SandboxHandle, SandboxId, SandboxProcess, SandboxProvider, SandboxRequest, WorkspaceRef } from "../shared/types.ts";
 import { anyWorkerAlive, awaitResult, enqueue, isWorkerAlive, newReqId, workerFor } from "../infra/byoc.ts";
 
 const WORKDIR = "/workspace"; // logical; the worker maps it to its own directory per sandbox
@@ -40,6 +40,28 @@ function makeSandbox(id: SandboxId, envId: string): Sandbox {
     },
     async writeFile(p, data) {
       await call({ req_id: newReqId(), op: "write", sandbox_id: id, path: p, content_b64: Buffer.from(data).toString("base64") }, 60_000);
+    },
+    async spawn(cmd, opts = {}): Promise<SandboxProcess> {
+      const proc = newReqId();
+      const out: ((c: string) => void)[] = []; const err: ((c: string) => void)[] = []; const exit: ((code: number | null) => void)[] = [];
+      let code: number | null | undefined; // undefined while running
+      const stop = new AbortController();
+      await enqueue(envId, { req_id: proc, op: "spawn", sandbox_id: id, command: cmd, cwd: opts.cwd, env: opts.env });
+      // The process lives as long as the run does; the run's own timeout is what bounds it.
+      void awaitResult(proc, { timeoutMs: env.RUN_TIMEOUT_MS + 60_000, signal: stop.signal, onChunk: (s, d) => { for (const cb of s === "stdout" ? out : err) cb(d); } })
+        .then((r) => { if (!r.ok) for (const cb of err) cb(`${r.error}\n`); return r.ok ? ((r.result as { code?: number } | null)?.code ?? null) : 1; }, () => null)
+        .then((c) => { code = c; for (const cb of exit) cb(c); });
+      // stdin frames are queued in order; a failed enqueue means the worker is unreachable
+      let tail: Promise<unknown> = Promise.resolve();
+      const send = (req: Parameters<typeof enqueue>[1]) => { tail = tail.then(() => enqueue(envId, req)).catch(() => {}); };
+      return {
+        write: (d) => { if (code !== undefined) throw new Error("process stdin is closed"); send({ req_id: newReqId(), op: "stdin", sandbox_id: id, proc, data: d }); },
+        end: () => send({ req_id: newReqId(), op: "stdin", sandbox_id: id, proc, end: true }),
+        onStdout: (cb) => { out.push(cb); },
+        onStderr: (cb) => { err.push(cb); },
+        onExit: (cb) => { if (code !== undefined) cb(code); else exit.push(cb); },
+        kill: () => { send({ req_id: newReqId(), op: "kill", sandbox_id: id, proc }); setTimeout(() => stop.abort(), 5000).unref(); },
+      };
     },
   };
 }

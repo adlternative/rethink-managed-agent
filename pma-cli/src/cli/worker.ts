@@ -6,7 +6,7 @@
  * (one sub-directory per sandbox, file access confined to it), and posts results back.
  * Nothing on the server ever reaches into this machine.
  */
-import { spawn, execFile } from "node:child_process";
+import { spawn, execFile, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { mkdir, readFile, rm, writeFile, realpath, stat } from "node:fs/promises";
 import { hostname } from "node:os";
 import path from "node:path";
@@ -22,7 +22,10 @@ type Req =
   | { req_id: string; op: "read"; sandbox_id: string; path: string }
   | { req_id: string; op: "write"; sandbox_id: string; path: string; content_b64: string }
   | { req_id: string; op: "capture"; sandbox_id: string; prev: any }
-  | { req_id: string; op: "destroy"; sandbox_id: string };
+  | { req_id: string; op: "destroy"; sandbox_id: string }
+  | { req_id: string; op: "spawn"; sandbox_id: string; command: string; cwd?: string; env?: Record<string, string> }
+  | { req_id: string; op: "stdin"; sandbox_id: string; proc: string; data?: string; end?: boolean }
+  | { req_id: string; op: "kill"; sandbox_id: string; proc: string };
 
 export async function cmdWorker(args: string[]): Promise<void> {
   const { flags } = parseArgs(args);
@@ -41,6 +44,8 @@ export async function cmdWorker(args: string[]): Promise<void> {
     return r.json();
   };
   const sandboxes = new Set<string>();
+  /** Long-lived processes started by `spawn`, by the spawn's req_id. */
+  const procs = new Map<string, ChildProcessWithoutNullStreams>();
   const dirOf = (id: string) => path.join(workdir, id.replace(/[^A-Za-z0-9_-]/g, "_"));
   /** Resolve a sandbox-relative path and refuse anything that escapes the sandbox dir (symlinks included). */
   const inside = async (id: string, p: string) => {
@@ -125,6 +130,35 @@ export async function cmdWorker(args: string[]): Promise<void> {
             // non-git: the files stay here; only this worker can bring them back
             await done({ kind: "byoc", worker: workerId, path: dir });
           }
+          break;
+        }
+        // A long-lived process with stdin (the plugin host). Not awaited: the loop keeps polling so
+        // its stdin frames and other requests keep flowing; `done` is posted when it exits.
+        case "spawn": {
+          const dir = dirOf(req.sandbox_id);
+          const cwd = req.cwd ? await inside(req.sandbox_id, req.cwd) : dir;
+          const id = req.req_id;
+          const child = spawn("bash", ["-lc", req.command], { cwd, env: { PATH: process.env.PATH ?? "", HOME: dir, LANG: process.env.LANG ?? "C.UTF-8", TERM: "dumb", ...req.env }, stdio: ["pipe", "pipe", "pipe"] });
+          procs.set(id, child);
+          child.stdin.on("error", () => {}); // EPIPE once the process is gone
+          const send = (stream: "stdout" | "stderr", data: string) => post("result", { req_id: id, type: "chunk", stream, data }).catch(() => {});
+          let pending: Promise<unknown> = Promise.resolve();
+          child.stdout.on("data", (d: Buffer) => { pending = pending.then(() => send("stdout", d.toString())); });
+          child.stderr.on("data", (d: Buffer) => { pending = pending.then(() => send("stderr", d.toString())); });
+          const finish = (code: number) => { if (!procs.delete(id)) return; void pending.then(() => post("result", { req_id: id, type: "done", ok: true, result: { code } })).catch(() => {}); };
+          child.on("error", () => finish(127));
+          child.on("close", (c, sig) => finish(c ?? (sig ? 137 : 1)));
+          break;
+        }
+        case "stdin": {
+          const child = procs.get(req.proc);
+          if (child && req.data !== undefined && child.stdin.writable) child.stdin.write(req.data);
+          if (child && req.end) child.stdin.end();
+          break;
+        }
+        case "kill": {
+          const child = procs.get(req.proc);
+          if (child) { child.stdin.end(); setTimeout(() => child.kill("SIGKILL"), 2000).unref(); }
           break;
         }
         case "destroy": {

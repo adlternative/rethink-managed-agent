@@ -1,10 +1,12 @@
 /**
  * Builds the tarball that runs a plugin host *inside* a sandbox: the host sources, typebox, and the
- * agent's packages (remapped under packages/<n>). Cached per agent + source list.
+ * agent's packages (remapped under packages/<n>). Built once per package list in this process; its
+ * key is a hash of the bundled files, so a sandbox that already holds this exact bundle skips the
+ * upload and a changed plugin never runs from a stale copy.
  */
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cp, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -41,11 +43,25 @@ function hoistRoot(dir: string): string | null {
   return null;
 }
 
+/** sha256 over every file's relative path and bytes, in a stable order. */
+async function treeHash(root: string): Promise<string> {
+  const h = createHash("sha256");
+  const walk = async (dir: string): Promise<void> => {
+    for (const e of (await readdir(dir, { withFileTypes: true })).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) await walk(p);
+      else if (e.isFile()) { h.update(path.relative(root, p)); h.update("\0"); h.update(await readFile(p)); h.update("\0"); }
+    }
+  };
+  await walk(root);
+  return h.digest("hex").slice(0, 16);
+}
+
 const cache = new Map<string, Promise<HostBundle>>();
 
 export function buildHostBundle(manifests: PackageManifest[], repoRoot: string): Promise<HostBundle> {
-  const key = createHash("sha256").update(JSON.stringify(manifests.map((m) => m.dir))).digest("hex").slice(0, 16);
-  let p = cache.get(key);
+  const cacheKey = JSON.stringify(manifests.map((m) => m.dir));
+  let p = cache.get(cacheKey);
   if (!p) {
     p = (async () => {
       const stage = await mkdtemp(path.join(tmpdir(), "pma-host-"));
@@ -54,7 +70,7 @@ export function buildHostBundle(manifests: PackageManifest[], repoRoot: string):
         await mkdir(path.join(stage, "node_modules"), { recursive: true });
         await cp(path.join(repoRoot, "src/plugins"), path.join(stage, "src/plugins"), { recursive: true });
         await cp(path.join(repoRoot, "node_modules/typebox"), path.join(stage, "node_modules/typebox"), { recursive: true, dereference: true });
-        const remapped: PackageManifest[] = [];
+        const rels: string[] = [];
         for (const [i, m] of manifests.entries()) {
           const rel = `packages/${i}-${path.basename(m.dir).replace(/[^A-Za-z0-9_.-]/g, "_")}`;
           await cp(m.dir, path.join(stage, rel), { recursive: true, dereference: true, filter: confinedTo(m.dir) });
@@ -65,19 +81,21 @@ export function buildHostBundle(manifests: PackageManifest[], repoRoot: string):
             const skip = confinedTo(nm);
             await cp(nm, path.join(stage, rel, "node_modules"), { recursive: true, dereference: true, filter: async (src) => path.resolve(src) !== self && !path.resolve(src).startsWith(self + path.sep) && (await skip(src)) });
           }
-          remapped.push({ ...m, dir: path.posix.join(bundleDir(key), rel) });
+          rels.push(rel);
         }
         const out = path.join(stage, "bundle.tgz");
+        await mkdir(path.join(stage, "packages"), { recursive: true });
+        const key = await treeHash(stage);
+        const remapped = manifests.map((m, i) => ({ ...m, dir: path.posix.join(bundleDir(key), rels[i]!) }));
         await run("tar", ["czf", out, "-C", stage, "src", "node_modules", "packages"]);
-        await writeFile(out + ".key", key);
         return { tgz: new Uint8Array(await readFile(out)), manifests: remapped, key };
       } finally {
         // keep the tgz bytes in memory; drop the staging dir
         await rm(stage, { recursive: true, force: true });
       }
     })();
-    cache.set(key, p);
-    p.catch(() => cache.delete(key));
+    cache.set(cacheKey, p);
+    p.catch(() => cache.delete(cacheKey));
   }
   return p;
 }

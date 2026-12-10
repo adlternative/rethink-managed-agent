@@ -1,4 +1,4 @@
-import { disallowedEverywhere } from "./allow.ts";
+import { disallowed } from "./allow.ts";
 /**
  * Installs package sources into a per-agent dir and reads their manifests.
  * Sources: "npm:<spec>", "git:<url>[@ref]", or a local path (used in place).
@@ -69,8 +69,8 @@ const installing = new Map<string, Promise<unknown>>();
 
 /** Install (cached by source list) and return manifests. */
 export async function ensurePackages(agentId: string, sources: string[]): Promise<PackageManifest[]> {
-  const blocked = disallowedEverywhere(sources); // fail fast only if a package can run in NO placement
-  if (blocked.length) throw new Error(`plugin packages allowed in no placement: ${blocked.join(", ")}`);
+  const blocked = disallowed(sources);
+  if (blocked.length) throw new Error(`plugin packages not allowed by PLUGIN_ALLOW: ${blocked.join(", ")}`);
   const root = agentDirFor(agentId);
   const prev = installing.get(root) ?? Promise.resolve();
   const job = prev.catch(() => {}).then(() => install(agentId, root, sources));

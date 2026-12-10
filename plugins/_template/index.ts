@@ -4,11 +4,11 @@ import { Type } from "typebox";
 /**
  * Starter plugin — copy this directory, rename it (and the package.json name), delete what you don't
  * need. A plugin is one default-exported function that receives `p` and registers tools, commands
- * and hooks. It has NO ambient authority: no fs, no child_process, no net. Every side effect goes
- * through `ctx`, which the runner mediates. The same code runs unchanged whether the plugin is
- * hosted on the runner (`plugin_host=runner`) or inside the user's sandbox (`plugin_host=sandbox`).
+ * and hooks. All of it — hooks included — runs in a host process inside the session's sandbox, never
+ * on the runner: Node's fs / child_process / net work and see what the sandbox sees. Anything
+ * outside the sandbox (store, model, events, sub-agents, the session) goes through `ctx`.
  *
- * ── ctx cheat-sheet (the only way out) ────────────────────────────────────────────────────────
+ * ── ctx cheat-sheet ────────────────────────────────────────────────────────
  *   ctx.sessionId / agentId / workspaceId         who this call is for
  *   ctx.session.note(text)                         leave a note for the user (not seen by the model)
  *   ctx.session.send(text)                         inject a user-role message (steer the run / next run)
@@ -22,7 +22,7 @@ import { Type } from "typebox";
  *   ctx.model.complete(prompt, {system,maxTokens}) one-shot model call (no tools)
  *   ctx.agent.run(task, {isolated?,tools,...})     run a sub-agent; isolated=true forks the workspace
  *   ctx.agents.spawn/wait/steer/reply/stop/list    multi-agent handles (see plugins/team, plugins/workflow)
- *   ctx.fetch(url, init)                           HTTP egress, governed by PLUGIN_FETCH_ALLOW
+ *   ctx.fetch(url, init)                           HTTP egress, from the sandbox (needs the environment's network=bridge)
  *   ctx.log(...args)                               runner log
  * ──────────────────────────────────────────────────────────────────────────────────────────────
  */

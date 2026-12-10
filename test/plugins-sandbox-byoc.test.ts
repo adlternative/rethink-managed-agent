@@ -115,3 +115,33 @@ describe("ByocProvider.removeMount / captureMount", () => {
     expect(await p().captureMount("env_x", "sbx_m", "/workspace", { kind: "git", remote: "r", base: "b" })).toEqual({ kind: "git", remote: "r", base: "new" });
   });
 });
+
+describe("ByocProvider.spawn (plugin host transport)", () => {
+  it("enqueues a spawn, relays stdin / end / kill by the spawn's id, and reports output and the exit code", async () => {
+    results.set("req_1", { ok: true });
+    const sb = (await p().addMount("env_x", "sbx_m", { kind: "empty" })).sandbox;
+    chunks.set("req_2", [{ stream: "stdout", data: "out" }, { stream: "stderr", data: "err" }]);
+    results.set("req_2", { ok: true, result: { code: 7 } });
+    const proc = await sb.spawn("node host.ts", { env: { A: "1" } });
+    expect(enqueued[1]).toEqual({ req_id: "req_2", op: "spawn", sandbox_id: "sbx_m", command: "node host.ts", cwd: undefined, env: { A: "1" } });
+    const code = await new Promise<number | null>((r) => proc.onExit(r));
+    expect(code).toBe(7);
+    // a process that already exited refuses writes instead of queueing them forever
+    expect(() => proc.write("late")).toThrow(/stdin is closed/);
+  });
+
+  it("stdin frames are enqueued in order while the process runs", async () => {
+    results.set("req_1", { ok: true });
+    const sb = (await p().addMount("env_x", "sbx_m", { kind: "empty" })).sandbox;
+    let finish: (r: Result) => void = () => {};
+    const byoc = await import("../src/infra/byoc.ts");
+    const spy = vi.spyOn(byoc, "awaitResult").mockImplementationOnce(() => new Promise((r) => { finish = r as never; }) as never);
+    const proc = await sb.spawn("cat");
+    proc.write("a\n"); proc.write("b\n"); proc.end(); proc.kill();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(enqueued.slice(2).map((e) => [e.op, e.proc, e.data ?? (e.end ? "<end>" : undefined)])).toEqual([["stdin", "req_2", "a\n"], ["stdin", "req_2", "b\n"], ["stdin", "req_2", "<end>"], ["kill", "req_2", undefined]]);
+    finish({ ok: true, result: { code: 0 } });
+    expect(await new Promise((r) => proc.onExit(r))).toBe(0);
+    spy.mockRestore();
+  });
+});

@@ -1,10 +1,11 @@
 /**
- * pma plugin API — the only surface third-party code sees.
+ * pma plugin API — the surface third-party code programs against.
  *
- * Design rule: no ambient authority. A plugin never gets Node's fs / child_process / net; it
- * gets `ctx` with capabilities that are all mediated by the runner (sandbox, fetch, store, model,
- * sub-agent). Plugins run in a separate host process started with Node's permission model
- * (no fs write, no child processes), so `ctx` is the only way out.
+ * Design rule: plugin code never runs on the runner. Hooks, tools and commands all execute in a host
+ * process inside the session's own sandbox, so the sandbox is the security boundary: there a plugin
+ * may use Node's fs / child_process / net like any other program in it. What lives outside the
+ * sandbox (the store, the model, the event log, sub-agents, the session) is reached through `ctx`,
+ * whose calls go back to the runner and are scoped to this session.
  *
  * Packages: package.json with a `pma` field
  *   { "pma": { "plugins": ["./index.ts"], "skills": ["./skills"], "prompts": ["./prompts"] } }
@@ -39,7 +40,10 @@ export interface ModelRequestStartEvent { type: "model_request_start"; model: st
 export interface ModelRequestEndEvent { type: "model_request_end"; model: string; stopReason: string; usage: { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens: number }; contextTokens: number; contextWindow: number }
 /** The assistant produced a message (text + tool calls it wants to make). Read-only. */
 export interface MessageEndEvent { type: "message_end"; text: string; thinking?: string; toolCalls: { id: string; name: string; input: unknown }[]; stopReason: string }
-export interface ToolCallEvent { type: "tool_call"; toolName: string; input: unknown; toolCallId: string }
+/** Runner-resolved operation target; absent for tools with no declared environment semantics. */
+export interface ToolTarget { env: string; workspaceId: string; sandboxId?: string }
+export interface ToolInvocation { executionEnv: string; target?: ToolTarget }
+export interface ToolCallEvent { type: "tool_call"; toolName: string; input: unknown; toolCallId: string; invocation?: ToolInvocation }
 export interface ToolCallResult { block?: boolean; reason?: string; /** replace the arguments the tool runs with */ input?: unknown }
 /**
  * A tool-result content block, aligned with what the model exchanges: text, or an inline image
@@ -50,7 +54,7 @@ export interface ToolCallResult { block?: boolean; reason?: string; /** replace 
  * event `ContentBlock` has no inline-image form) — upload it via the Files API if it must persist.
  */
 export type ToolResultContent = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
-export interface ToolResultEvent { type: "tool_result"; toolName: string; input: unknown; toolCallId: string; content: ToolResultContent[]; isError: boolean }
+export interface ToolResultEvent { type: "tool_result"; toolName: string; input: unknown; toolCallId: string; content: ToolResultContent[]; isError: boolean; invocation?: ToolInvocation }
 export interface ToolResultResult { content?: ToolResultContent[]; isError?: boolean }
 export interface TurnEvent { type: "turn_start" | "turn_end"; turn: number; /** turn_end only */ toolCalls?: number }
 export interface TurnEndResult { /** stop the run after this turn */ stop?: boolean; reason?: string }
@@ -166,7 +170,7 @@ export interface AgentsCapability {
 }
 
 export interface FetchCapability {
-  /** HTTP via the runner; the agent's allowlist (env PLUGIN_FETCH_ALLOW) is enforced there. */
+  /** HTTP from inside the sandbox, on its network (the environment's `network`: "none" means no egress). 30s timeout, body capped at 200k chars. */
   (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }): Promise<{ status: number; headers: Record<string, string>; body: string }>;
 }
 

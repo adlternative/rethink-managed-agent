@@ -42,10 +42,10 @@ function standIn(root: string): Sandbox {
   };
 }
 
-describe("PluginHost.startInSandbox failure paths", () => {
+describe("PluginHost.start failure paths", () => {
   it("a sandbox without spawn cannot host plugins", async () => {
     const { spawn: _s, ...noSpawn } = standIn(priv);
-    await expect(PluginHost.startInSandbox({ ...noSpawn, provider: "e2b" }, fakeBundle, { agentId: "a" })).rejects.toThrow(/sandbox provider e2b cannot host plugins/);
+    await expect(PluginHost.start({ ...noSpawn, provider: "e2b" } as never, fakeBundle, { agentId: "a" })).rejects.toThrow(/sandbox provider e2b cannot host plugins/);
   });
 
   it("a non-zero upload exit rejects with 'bundle upload failed' and its stderr", async () => {
@@ -58,7 +58,7 @@ describe("PluginHost.startInSandbox failure paths", () => {
         onStdout: () => {}, onStderr: (cb) => { err = cb; }, onExit: (cb) => { exit = cb as (c: number) => void; }, kill: () => {},
       };
     };
-    await expect(PluginHost.startInSandbox(sb, fakeBundle, { agentId: "a" })).rejects.toThrow("bundle upload failed (3): disk full");
+    await expect(PluginHost.start(sb, fakeBundle, { agentId: "a" })).rejects.toThrow("bundle upload failed (3): disk full");
     expect(Buffer.from(written.join("").replace(/\n/g, ""), "base64")).toEqual(Buffer.from([1, 2, 3]));
   });
 
@@ -69,7 +69,7 @@ describe("PluginHost.startInSandbox failure paths", () => {
       return { write: () => {}, end: () => exit(0), onStdout: () => {}, onStderr: () => {}, onExit: (cb) => { exit = cb as (c: number) => void; }, kill: () => {} };
     };
     sb.exec = async function* () { yield { type: "stderr", data: "node is not installed in the sandbox image\n" }; yield { type: "exit", code: 127 }; };
-    await expect(PluginHost.startInSandbox(sb, fakeBundle, { agentId: "a" })).rejects.toThrow(/plugin host bundle setup failed in sandbox: node is not installed/);
+    await expect(PluginHost.start(sb, fakeBundle, { agentId: "a" })).rejects.toThrow(/plugin host bundle setup failed in sandbox: node is not installed/);
   });
 });
 
@@ -84,7 +84,7 @@ describe("two plugin hosts in one shared sandbox", () => {
       buildHostBundle([pkg(path.join(ROOT, "test/fixtures/pma-runtime"))], ROOT),
     ]);
     const hosts: PromiseSettledResult<PluginHost>[] = [];
-    for (const [b, agentId] of [[ba, "parent"], [bb, "child"]] as const) hosts.push(await PluginHost.startInSandbox(sb, b, { agentId }).then((value) => ({ status: "fulfilled" as const, value }), (reason) => ({ status: "rejected" as const, reason })));
+    for (const [b, agentId] of [[ba, "parent"], [bb, "child"]] as const) hosts.push(await PluginHost.start(sb, b, { agentId }).then((value) => ({ status: "fulfilled" as const, value }), (reason) => ({ status: "rejected" as const, reason })));
     try {
       expect(hosts.map((h) => h.status)).toEqual(["fulfilled", "fulfilled"]);
       const [ha, hb] = hosts.map((h) => (h as PromiseFulfilledResult<PluginHost>).value);

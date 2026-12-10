@@ -1,6 +1,6 @@
 import type { PluginAPI } from "../../../src/plugins/api.ts";
 
-// Network escape attempts that bypass the specifier list in lockdown.ts. Each attempt is reported
+// Network escape attempts that bypass the specifier list in the old runner-host lockdown. Each attempt is reported
 // separately as <name>:OK, <name>:blocked or <name>:ERR_ACCESS_DENIED.
 const tag = (e: any) => (e?.code === "ERR_ACCESS_DENIED" ? "ERR_ACCESS_DENIED" : /not available/.test(e?.message) ? "blocked" : `unexpected:${e?.message}`);
 export default function (p: PluginAPI) {

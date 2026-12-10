@@ -121,7 +121,7 @@ export interface FakeOpts {
 }
 
 export function envFixture(id = "env_main", over: Partial<EnvironmentResource> = {}): EnvironmentResource {
-  return { id, owner_id: "prc_a", name: id, provider: "local", image: null, network: "none", plugin_host: "runner", workspace: { kind: "empty" }, created_at: T0, ...over };
+  return { id, owner_id: "prc_a", name: id, provider: "local", image: null, network: "none", workspace: { kind: "empty" }, created_at: T0, ...over };
 }
 export function wsFixture(id = "ws_main", ref: WorkspaceRef = { kind: "empty" }): WorkspaceResource {
   return { id, owner_id: "prc_a", spec: { kind: "empty" }, ref, created_at: T0, updated_at: T0 };
@@ -173,7 +173,7 @@ export function fakeDeps(o: FakeOpts = {}) {
       message: async () => {},
       stop: async () => {},
     },
-    pluginsFor: async () => ({ manifests: o.host ? [{ name: "fake" } as never] : [], skills: [], prompts: [], runnerHost: async () => o.host as never, bundle: async () => { throw new Error("no bundle"); } }),
+    pluginsFor: async () => ({ manifests: o.host ? [{ name: "fake" } as never] : [], skills: [], prompts: [], startHost: async () => o.host as never }),
     pluginStore: { get: async () => null, set: async () => {} },
     principalFetchAllow: async () => "*",
     vaultSecrets: async () => ({}),

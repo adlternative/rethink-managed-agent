@@ -302,7 +302,7 @@ export const anthropicAgents = new Hono()
     const network = cfg.type === "cloud" && cfg.networking?.type === "limited" ? "none" : "bridge";
     const row = await repos.environments.create({
       owner_id: ownerId(c), name: body.name, provider, image: null, network,
-      plugin_host: "runner", workspace: { kind: "empty" },
+      workspace: { kind: "empty" },
     } as never);
     return c.json(toCmaEnvironment(row, cfg.type), 201);
   })

@@ -53,7 +53,7 @@ export function reset(): void {
 export const seed = {
   principal: (id: string) => { const p = { id, kind: "user", handle: null, display_name: id, created_at: now() }; store.principals.set(id, p); return p; },
   agent: (owner: string, extra: Row = {}) => { const a = { id: newId("agent"), owner_id: owner, name: "a", model: { provider: "qoder", id: "auto" }, system: null, tools: ["bash"], packages: [], skills: [], created_at: now(), ...extra }; store.agents.set(a.id, a); return a; },
-  environment: (owner: string, extra: Row = {}) => { const e = { id: newId("env"), owner_id: owner, name: "e", provider: "local", image: null, network: "none", plugin_host: "runner", worker_key: null, workspace: { kind: "empty" }, created_at: now(), ...extra }; store.environments.set(e.id, e); return e; },
+  environment: (owner: string, extra: Row = {}) => { const e = { id: newId("env"), owner_id: owner, name: "e", provider: "local", image: null, network: "none", worker_key: null, workspace: { kind: "empty" }, created_at: now(), ...extra }; store.environments.set(e.id, e); return e; },
   workspace: (owner: string, ref: Row = { kind: "empty" }, spec: Row = { kind: "empty" }) => { const w = { id: newId("ws"), owner_id: owner, spec, ref, created_at: now(), updated_at: now() }; store.workspaces.set(w.id, w); return w; },
   session: (owner: string, extra: Row = {}) => {
     const agent = seed.agent(owner); const env = seed.environment(owner); const ws = seed.workspace(owner);

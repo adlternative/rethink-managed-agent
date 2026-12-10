@@ -25,7 +25,6 @@ CREATE TABLE IF NOT EXISTS environments (
   provider TEXT NOT NULL,
   image TEXT,
   network TEXT NOT NULL DEFAULT 'none',
-  plugin_host TEXT NOT NULL DEFAULT 'runner',
   worker_key TEXT,
   workspace JSONB NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -129,7 +128,8 @@ CREATE TABLE IF NOT EXISTS plugin_store (
   PRIMARY KEY (scope, owner, key)
 );
 ALTER TABLE environments ADD COLUMN IF NOT EXISTS network TEXT NOT NULL DEFAULT 'none';
-ALTER TABLE environments ADD COLUMN IF NOT EXISTS plugin_host TEXT NOT NULL DEFAULT 'runner';
+-- plugins always run inside the sandbox now; the per-environment placement is gone
+ALTER TABLE environments DROP COLUMN IF EXISTS plugin_host;
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS parent_id TEXT;
 INSERT INTO session_environments (session_id, key, environment_id, workspace_id)
   SELECT id, 'main', environment_id, workspace_id FROM sessions s WHERE NOT EXISTS (SELECT 1 FROM session_environments e WHERE e.session_id = s.id) ON CONFLICT DO NOTHING;
@@ -196,7 +196,7 @@ CREATE INDEX IF NOT EXISTS sessions_owner      ON sessions(owner_id);
 -- a prefix so a container is never shared across principals.
 ALTER TABLE sandboxes ADD COLUMN IF NOT EXISTS owner_id TEXT;
 CREATE INDEX IF NOT EXISTS sandboxes_owner ON sandboxes(owner_id) WHERE status <> 'destroyed';
--- Per-principal plugin fetch allowlist (comma list of hosts, or '*'); NULL falls back to PLUGIN_FETCH_ALLOW.
+-- Per-principal plugin fetch allowlist (comma list of hosts, or '*'); NULL falls back to PLUGIN_FETCH_ALLOW. Governs runner-side egress (MCP servers).
 ALTER TABLE principals ADD COLUMN IF NOT EXISTS fetch_allow TEXT;
 
 -- ============================================================================

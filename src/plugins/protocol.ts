@@ -16,7 +16,8 @@ export interface HostMethods {
   "tool.execute": { params: { session: SessionInfo; name: string; input: unknown }; result: { content: { type: "text"; text: string }[]; isError?: boolean } };
   "hook.emit": { params: { session: SessionInfo; event: HookEvent }; result: unknown };
 }
-// host -> runner (capability calls). `session` identifies which run they belong to.
+// host -> runner: the capabilities that need the runner (credentials, the database, other sandboxes).
+// `ctx.fetch` is not here: the host runs in the sandbox and uses its network directly.
 export interface RunnerMethods {
   "sandbox.exec": { params: { session: SessionInfo; command: string; cwd?: string; timeoutMs?: number; env?: string }; result: { stdout: string; stderr: string; code: number } };
   "sandbox.readFile": { params: { session: SessionInfo; path: string; env?: string }; result: string };
@@ -27,7 +28,6 @@ export interface RunnerMethods {
   "store.set": { params: { session: SessionInfo; key: string; scope: "agent" | "workspace"; value: unknown }; result: null };
   "model.complete": { params: { session: SessionInfo; prompt: string; system?: string; maxTokens?: number }; result: string };
   "agent.run": { params: { session: SessionInfo; task: string; system?: string; maxTurns?: number; tools?: string[]; isolated?: boolean; env?: string }; result: string | { report: string; patch?: string; sessionId: string } };
-  fetch: { params: { session: SessionInfo; url: string; method?: string; headers?: Record<string, string>; body?: string }; result: { status: number; headers: Record<string, string>; body: string } };
   "agents.spawn": { params: { session: SessionInfo; task: string; opts?: Record<string, unknown> }; result: { sessionId: string; name?: string; role?: string } };
   "agents.wait": { params: { session: SessionInfo; child: string; timeoutMs?: number; untilQuestion?: boolean }; result: unknown };
   "agents.status": { params: { session: SessionInfo; child: string }; result: unknown };

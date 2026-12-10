@@ -5,7 +5,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { Sandbox as E2bSandbox } from "e2b";
 import { env } from "../shared/env.ts";
-import type { ExecChunk, ExecOptions, Sandbox, SandboxHandle, SandboxId, SandboxProvider, SandboxRequest, WorkspaceRef } from "../shared/types.ts";
+import type { ExecChunk, ExecOptions, Sandbox, SandboxHandle, SandboxId, SandboxProcess, SandboxProvider, SandboxRequest, WorkspaceRef } from "../shared/types.ts";
 import { captureDir } from "./workspace.ts";
 
 /**
@@ -79,6 +79,24 @@ function makeSandbox(id: SandboxId, sbx: E2bSandbox, workdir: string, secrets: R
     },
     async readFile(p) { return sbx.files.read(insidePath(workdir, p), { format: "bytes" }); },
     async writeFile(p, data) { await sbx.files.write(insidePath(workdir, p), new Blob([data])); },
+    async spawn(cmd, o = {}): Promise<SandboxProcess> {
+      const out: ((c: string) => void)[] = []; const err: ((c: string) => void)[] = []; const exit: ((code: number | null) => void)[] = [];
+      let code: number | null | undefined; // undefined while running
+      const handle = await sbx.commands.run(cmd, { background: true, stdin: true, cwd: o.cwd ? path.posix.resolve(workdir, o.cwd) : workdir, envs: { ...secrets, ...o.env }, timeoutMs: 0, onStdout: (d) => { for (const cb of out) cb(d); }, onStderr: (d) => { for (const cb of err) cb(d); } });
+      const exited = (c: number | null) => { if (code !== undefined) return; code = c; for (const cb of exit) cb(c); };
+      void handle.wait().then((r) => exited(r.exitCode), (e: { exitCode?: number }) => exited(e.exitCode ?? 1));
+      // stdin writes are remote calls: keep them in order, and treat a failed one as the process being gone
+      let tail: Promise<unknown> = Promise.resolve();
+      const queue = (f: () => Promise<unknown>) => { tail = tail.then(f).catch(() => { void handle.kill().catch(() => {}); }); };
+      return {
+        write: (d) => { if (code !== undefined) throw new Error("process stdin is closed"); queue(() => handle.sendStdin(d)); },
+        end: () => queue(() => handle.closeStdin()),
+        onStdout: (cb) => { out.push(cb); },
+        onStderr: (cb) => { err.push(cb); },
+        onExit: (cb) => { if (code !== undefined) cb(code); else exit.push(cb); },
+        kill: () => { queue(() => handle.closeStdin()); setTimeout(() => { if (code === undefined) void handle.kill().catch(() => {}); }, 2000).unref(); },
+      };
+    },
   };
 }
 

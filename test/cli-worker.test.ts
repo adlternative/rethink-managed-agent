@@ -51,6 +51,30 @@ describe("cli worker (BYOC)", () => {
     expect(done("r7")).toMatchObject({ ok: true });
   });
 
+  it("spawn keeps a process with stdin alive across polls: stdin frames reach it, output streams back, exit posts done", async () => {
+    const queue: WorkerRequest[] = [
+      { req_id: "r1", op: "create", sandbox_id: "sbx_1", workspace_ref: { kind: "empty" } },
+      { req_id: "p1", op: "spawn", sandbox_id: "sbx_1", command: 'echo "tag=$TAG"; cat', env: { TAG: "host" } },
+      { req_id: "r3", op: "stdin", sandbox_id: "sbx_1", proc: "p1", data: "ping\n" },
+      { req_id: "r4", op: "exec", sandbox_id: "sbx_1", command: "echo other" }, // the loop is not blocked by the running process
+      { req_id: "r5", op: "stdin", sandbox_id: "sbx_1", proc: "p1", end: true },
+    ];
+    const results: any[] = [];
+    stub = await startStub((r, res) => {
+      if (r.path.endsWith("/worker/poll")) return sendJson(res, 200, { request: queue.shift() ?? null });
+      results.push(r.json);
+      sendJson(res, 200, { ok: true });
+    });
+    const workdir = await mkdtemp(path.join(tmpdir(), "pma-worker-"));
+    dirs.push(workdir);
+    const done = (id: string) => results.find((x) => x.req_id === id && x.type === "done");
+    await runWorker({ client: new Client({ base: stub.url }), envId: "env_b", key: "wk_test", workdir, workerId: "w1", log: () => {}, stopped: () => !!done("p1") });
+    expect(results.filter((x) => x.req_id === "p1" && x.type === "chunk").map((c) => c.data).join("")).toBe("tag=host\nping\n");
+    expect(done("r4").result).toEqual({ code: 0 });
+    expect(done("p1")).toEqual({ req_id: "p1", type: "done", ok: true, result: { code: 0 } });
+    expect(done("r3")).toBeUndefined(); // stdin frames are not answered
+  });
+
   it("captures a git workspace as a patch against HEAD", async () => {
     const run = promisify(execFile);
     const workdir = await mkdtemp(path.join(tmpdir(), "pma-worker-"));

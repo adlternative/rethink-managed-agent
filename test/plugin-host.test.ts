@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import path from "node:path";
 import { PluginHost, type Capabilities } from "../src/plugins/client.ts";
+import { startLocalHost } from "./fixtures/local-host.ts";
 import { loadContent, type PackageManifest } from "../src/plugins/installer.ts";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
@@ -19,7 +20,6 @@ const caps: Capabilities = {
   storeSet: async (key, scope, value) => { store.set(`${scope}:${key}`, value); },
   modelComplete: async (prompt) => `completed: ${prompt}`,
   agentRun: async (task) => `sub-agent report for: ${task}`,
-  fetch: async (url) => ({ status: 200, headers: {}, body: `<html><body><h1>Hello ${url}</h1><script>x()</script></body></html>` }),
   log: (args) => calls.push(`log:${args.join(" ")}`),
   sessionNote: async (plugin, text) => { calls.push(`note:${plugin}:${text}`); },
   agentsSpawn: async (task, o) => { calls.push(`spawn:${o.role ?? "-"}:${task.slice(0, 20)}`); return { sessionId: `sess_c${calls.length}`, role: o.role as string | undefined }; },
@@ -37,8 +37,7 @@ const caps: Capabilities = {
 };
 
 beforeAll(async () => {
-  host = await PluginHost.start(
-    [
+  host = await startLocalHost([
       pkg(path.join(ROOT, "plugins/goal")),
       pkg(path.join(ROOT, "plugins/fork")),
       pkg(path.join(ROOT, "plugins/safety-net")),
@@ -46,9 +45,7 @@ beforeAll(async () => {
       pkg(path.join(ROOT, "plugins/team")),
       pkg(path.join(ROOT, "plugins/workflow")),
       pkg(path.join(ROOT, "test/fixtures/pi-ext-demo"), { kind: "pi" }),
-    ],
-    { agentId: "agent_t", repoRoot: ROOT },
-  );
+    ], "agent_t");
   host.attach(session, caps);
 }, 30_000);
 afterAll(() => host?.stop());
@@ -80,7 +77,13 @@ describe("plugin host", () => {
     expect((await tools.set_goal!.execute("1", { goal: "ship", steps: ["a", "b"] })).content[0]).toMatchObject({ text: "goal set with 2 steps" });
     expect((await tools.goal_progress!.execute("2", { done_steps: [0] })).content[0]).toMatchObject({ text: "remaining: b" });
     expect((await tools.fork!.execute("3", { task: "look around" })).content[0]).toMatchObject({ text: "sub-agent report for: look around" });
-    expect((await tools.web_fetch!.execute("4", { url: "https://example.com" })).content[0]!.text).toBe("HTTP 200\nHello https://example.com");
+    // ctx.fetch runs in the host process itself (in production: inside the sandbox, on its network)
+    const http = await import("node:http");
+    const srv = http.createServer((q, r) => { r.setHeader("content-type", "text/html"); r.end(`<html><body><h1>Hello ${q.url}</h1><script>x()</script></body></html>`); });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    try {
+      expect((await tools.web_fetch!.execute("4", { url: `http://127.0.0.1:${(srv.address() as { port: number }).port}/page` })).content[0]!.text).toBe("HTTP 200\nHello /page");
+    } finally { srv.close(); }
     expect((await tools.demo_secret!.execute("5", { name: "adl" })).content[0]).toMatchObject({ text: "secret-code-for-adl: PI-EXT-OK" });
   });
 
@@ -113,21 +116,6 @@ describe("plugin host", () => {
     expect(pl.content[0]!.text).toContain("report from");
   });
 
-  it("host cannot touch the filesystem, spawn processes, or reach the network", async () => {
-    // a throwaway plugin that tries to escape; loaded into a second host
-    const escape = await PluginHost.start([pkg(path.join(ROOT, "test/fixtures/pma-escape"))], { agentId: "agent_e", repoRoot: ROOT });
-    escape.attach(session, caps);
-    const t = Object.fromEntries(escape.agentTools(session).map((x) => [x.name, x]));
-    const r = await t.escape!.execute("1", {});
-    expect(r.content[0]!.text).toMatch(/write:ERR_ACCESS_DENIED/);
-    expect(r.content[0]!.text).toMatch(/spawn:blocked/); // child_process cannot even be resolved
-    expect(r.content[0]!.text).toMatch(/fetch:blocked/);
-    expect(r.content[0]!.text).toMatch(/http:blocked/);
-    expect(r.content[0]!.text).toMatch(/net:blocked/);
-    expect(r.content[0]!.text).toMatch(/readrepo:ERR_ACCESS_DENIED/); // repo root is not readable, only src/plugins + typebox + package dirs
-    escape.stop();
-  }, 30_000);
-
   it("loads skills from packages", async () => {
     const { skills } = await loadContent([pkg(path.join(ROOT, "plugins/web-fetch"), { skills: ["skills"] })]);
     expect(skills.map((s) => s.name)).toEqual(["web-research"]);
@@ -137,7 +125,7 @@ describe("plugin host", () => {
 
 describe("runtime switches (setModel / setActiveTools)", () => {
   it("routes ctx.session.setModel / setActiveTools through capabilities", async () => {
-    const h = await PluginHost.start([pkg(path.join(ROOT, "test/fixtures/pma-runtime"))], { agentId: "agent_rt", repoRoot: ROOT });
+    const h = await startLocalHost([pkg(path.join(ROOT, "test/fixtures/pma-runtime"))], "agent_rt");
     h.attach(session, caps);
     const t = Object.fromEntries(h.agentTools(session).map((x) => [x.name, x]));
     const r = await t.escalate!.execute("1", { model: "qoder/ultimate", tools: ["bash", "read"] });
@@ -150,7 +138,7 @@ describe("runtime switches (setModel / setActiveTools)", () => {
 
 describe("tool_result structured content", () => {
   it("passes blocks through, preserves images, and composes as middleware", async () => {
-    const h = await PluginHost.start([pkg(path.join(ROOT, "test/fixtures/pma-toolresult"))], { agentId: "agent_tr", repoRoot: ROOT });
+    const h = await startLocalHost([pkg(path.join(ROOT, "test/fixtures/pma-toolresult"))], "agent_tr");
     h.attach(session, caps);
     const r = await h.emit(session, {
       type: "tool_result", toolName: "bash", toolCallId: "t1", input: {},
@@ -166,7 +154,7 @@ describe("tool_result structured content", () => {
 
 describe("starter template", () => {
   it("loads and registers a tool, a command, and hooks", async () => {
-    const h = await PluginHost.start([pkg(path.join(ROOT, "plugins/_template"))], { agentId: "agent_tpl", repoRoot: ROOT });
+    const h = await startLocalHost([pkg(path.join(ROOT, "plugins/_template"))], "agent_tpl");
     h.attach(session, caps);
     expect(h.warnings).toEqual([]);
     expect(h.tools.map((t) => t.name)).toContain("template_echo");
@@ -188,10 +176,7 @@ describe("before_compact override hook (custom compaction)", () => {
     // summarizer answers with one
     const capsC: Capabilities = { ...caps, eventsGet: async () => events, modelComplete: async (prompt) => `## Decisions\n— STRUCTURED[${prompt.length}]` };
     // compactor is registered before pma-compact-two, so its summary must win.
-    const h = await PluginHost.start(
-      [pkg(path.join(ROOT, "plugins/compactor")), pkg(path.join(ROOT, "test/fixtures/pma-compact-two"))],
-      { agentId: "agent_c", repoRoot: ROOT },
-    );
+    const h = await startLocalHost([pkg(path.join(ROOT, "plugins/compactor")), pkg(path.join(ROOT, "test/fixtures/pma-compact-two"))], "agent_c");
     h.attach(session, capsC);
     expect([...h.hooks]).toContain("before_compact");
     const r = await h.emit(session, { type: "before_compact", contextTokens: 9000, contextWindow: 10000, messageCount: 2 });
@@ -202,7 +187,7 @@ describe("before_compact override hook (custom compaction)", () => {
 
   it("falls back to the built-in summarizer when the plugin cannot summarize", async () => {
     const capsC: Capabilities = { ...caps, eventsGet: async () => [], modelComplete: async () => "" };
-    const h = await PluginHost.start([pkg(path.join(ROOT, "plugins/compactor"))], { agentId: "agent_c2", repoRoot: ROOT });
+    const h = await startLocalHost([pkg(path.join(ROOT, "plugins/compactor"))], "agent_c2");
     h.attach(session, capsC);
     const r = await h.emit(session, { type: "before_compact", contextTokens: 9000, contextWindow: 10000, messageCount: 0 });
     expect(r?.summary).toBeUndefined(); // no events -> undefined -> harness runs its own summarizer
@@ -211,7 +196,7 @@ describe("before_compact override hook (custom compaction)", () => {
 });
 
 describe("plugin host inside a sandbox", () => {
-  it("runs the bundle with the sandbox's node; plugins may use fs/net directly there", async () => {
+  it("writes a harmless hook marker in the sandbox workdir and reuses its bundle", async () => {
     const { buildHostBundle } = await import("../src/plugins/bundle.ts");
     const { spawnProcess } = await import("../src/sandbox/exec.ts");
     const { mkdtemp, readFile: rf, writeFile: wf, mkdir } = await import("node:fs/promises");
@@ -229,16 +214,23 @@ describe("plugin host inside a sandbox", () => {
       async spawn(cmd: string, opts: { env?: Record<string, string> } = {}) { return spawnProcess("bash", ["-lc", cmd], { cwd: workdir, env: { ...process.env, ...opts.env } }); },
       // note: writeFile above is workspace-confined like the real providers, so the bundle must go via spawn
     };
-    const bundle = await buildHostBundle([pkg(path.join(ROOT, "test/fixtures/pma-escape"))], ROOT);
+    const bundle = await buildHostBundle([pkg(path.join(ROOT, "test/fixtures/workspace-marker"))], ROOT);
     expect(bundle.manifests[0]!.dir).toMatch(/^\/tmp\/pma-host\/[^/]+\/packages\//); // one dir per bundle
-    const host = await PluginHost.startInSandbox(sandbox, bundle, { agentId: "agent_s" });
+    const host = await PluginHost.start(sandbox, bundle, { agentId: "agent_s" });
     host.attach(session, caps);
-    const t = Object.fromEntries(host.agentTools(session).map((x) => [x.name, x]));
-    const text = (await t.escape!.execute("1", {})).content[0]!.text;
-    // inside the sandbox there is no permission model / lockdown: the sandbox is the boundary
-    expect(text).toMatch(/write:OK/);
-    expect(text).toMatch(/http:OK/);
-    expect(text).toMatch(/net:OK/);
-    host.stop();
+    try {
+      const result = await host.emit(session, { type: "context", systemPrompt: "", messageCount: 0, contextTokens: 0, contextWindow: 1024 });
+      expect(result?.appendSystemPrompt).toBe("marker written");
+      expect(await rf(path.join(workdir, "hook-marker.txt"), "utf8")).toBe("ready");
+      let uploads = 0;
+      const again = await PluginHost.start({ ...sandbox, spawn: (cmd: string, o?: { env?: Record<string, string> }) => { if (cmd.includes("base64 -d")) uploads++; return sandbox.spawn(cmd, o); } }, bundle, { agentId: "agent_s" });
+      try {
+        expect(uploads).toBe(0);
+        expect(again.hooks.has("context")).toBe(true);
+      } finally { again.stop(); }
+    } finally {
+      host.stop();
+      await (await import("node:fs/promises")).rm(workdir, { recursive: true, force: true });
+    }
   }, 60_000);
 });

@@ -16,4 +16,4 @@ All three were run end-to-end against the live stack with the local Qoder model.
 **http://localhost:8080/** (the dashboard) or via `GET /v1/sessions/:id/events`.
 
 `doc-review` needs the team plugin wired on the API: `COMPAT_TEAM_PACKAGE=/app/plugins/team` (already set
-in `docker-compose.yml`). `web_search` maps to the existing `plugins/web-search` pi plugin (`COMPAT_WEBSEARCH_PACKAGE`), which needs `plugin_host=sandbox` + `network=bridge` on the environment to run. Still accepted-and-ignored unless wired: `programmatic_tool_calling`.
+in `docker-compose.yml`). `web_search` maps to the existing `plugins/web-search` pi plugin (`COMPAT_WEBSEARCH_PACKAGE`), which needs `network=bridge` on the environment to run. Still accepted-and-ignored unless wired: `programmatic_tool_calling`.

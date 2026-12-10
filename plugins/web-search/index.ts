@@ -2,9 +2,8 @@ import type { PluginAPI } from "../../src/plugins/api.ts";
 import { Type } from "typebox";
 
 /**
- * This plugin deliberately uses the global fetch and node:fs instead of ctx.*: it only works when the
- * host runs inside the sandbox (environment.plugin_host = "sandbox", network = "bridge"). In runner
- * mode the lockdown makes both calls throw, which is the intended, visible failure.
+ * This plugin uses the global fetch and node:fs directly rather than ctx.*: the host runs inside the
+ * sandbox, so both are the sandbox's own. It needs an environment with network = "bridge".
  */
 const UA = "Mozilla/5.0 (compatible; pma-plugin-web-search/0.1)";
 const strip = (html: string) => html.replace(/<[^>]+>/g, " ").replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#x27;/g, "'").replace(/\s+/g, " ").trim();

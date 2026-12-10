@@ -37,7 +37,7 @@ describe.skipIf(!process.env.PMA_IT)("MCP credentials are sealed at rest and nev
       .use("*", async (c, next) => { c.set("owner" as never, OWNER as never); await next(); })
       .route("/v1/sessions", sessions).route("/openai/v1", openaiAgents).route("/agents-api/v1", agentsApi) as never;
     await db.principals.upsert({ id: OWNER, display_name: "it-mcp" });
-    envId = (await db.repos.environments.create({ owner_id: OWNER, name: "it-mcp", provider: "local", image: null, network: "none", plugin_host: "runner", workspace: { kind: "empty" } } as never)).id;
+    envId = (await db.repos.environments.create({ owner_id: OWNER, name: "it-mcp", provider: "local", image: null, network: "none", workspace: { kind: "empty" } } as never)).id;
   });
 
   afterAll(async () => {

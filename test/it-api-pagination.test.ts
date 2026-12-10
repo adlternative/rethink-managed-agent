@@ -21,7 +21,7 @@ describe.skipIf(!process.env.PMA_IT)("api pagination and query params against Po
 
     await db.principals.upsert({ id: OWNER, display_name: "it-api" });
     const agent = await db.repos.agents.create({ owner_id: OWNER, name: "it", model: { provider: "qoder", id: "auto" }, system: null, tools: [], packages: [], skills: [] });
-    const env = await db.repos.environments.create({ owner_id: OWNER, name: "it", provider: "local", image: null, network: "none", plugin_host: "runner", workspace: { kind: "empty" } });
+    const env = await db.repos.environments.create({ owner_id: OWNER, name: "it", provider: "local", image: null, network: "none", workspace: { kind: "empty" } });
     const ws = await db.repos.workspaces.create({ kind: "empty" }, { kind: "empty" }, OWNER);
     // Three sessions inside the same millisecond, distinct microseconds (as concurrent child spawns produce).
     for (const us of ["100", "400", "900"]) {

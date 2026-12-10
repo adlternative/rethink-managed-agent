@@ -21,7 +21,6 @@ beforeAll(async () => {
   tmp = await mkdtemp(path.join(tmpdir(), "pma-inst-"));
   process.env.PI_AGENT_ROOT = path.join(tmp, "agents");
   process.env.PLUGIN_ALLOW = "*";
-  process.env.PLUGIN_ALLOW_SANDBOX = "*";
   vi.spyOn(console, "log").mockImplementation(() => {});
   mod = await import("../src/plugins/installer.ts");
 });
@@ -69,18 +68,18 @@ describe("ensurePackages / readManifest", () => {
     await expect(mod.ensurePackages(agent(), ["relative/pkg"])).rejects.toThrow(/npm:, git:, or an absolute path/);
   });
 
-  it("a source allowed in no placement throws before anything is installed", async () => {
-    const saved = [process.env.PLUGIN_ALLOW, process.env.PLUGIN_ALLOW_SANDBOX];
-    process.env.PLUGIN_ALLOW = "/nowhere/"; process.env.PLUGIN_ALLOW_SANDBOX = "";
+  it("a source PLUGIN_ALLOW rejects throws before anything is installed", async () => {
+    const saved = process.env.PLUGIN_ALLOW;
+    process.env.PLUGIN_ALLOW = "/nowhere/";
     vi.resetModules();
     try {
       const fresh = await import("../src/plugins/installer.ts");
       const id = agent();
       runs.length = 0;
-      await expect(fresh.ensurePackages(id, ["npm:evil"])).rejects.toThrow(/allowed in no placement: npm:evil/);
+      await expect(fresh.ensurePackages(id, ["npm:evil"])).rejects.toThrow(/not allowed by PLUGIN_ALLOW: npm:evil/);
       expect(runs).toEqual([]);
       await expect(stat(fresh.agentDirFor(id))).rejects.toThrow();
-    } finally { [process.env.PLUGIN_ALLOW, process.env.PLUGIN_ALLOW_SANDBOX] = saved; vi.resetModules(); }
+    } finally { process.env.PLUGIN_ALLOW = saved; vi.resetModules(); }
   });
 
   it("a cache hit returns the cached manifests without re-reading package.json", async () => {

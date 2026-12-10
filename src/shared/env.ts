@@ -45,12 +45,10 @@ export const env = {
   E2B_SANDBOX_TIMEOUT_MS: Number(process.env.E2B_SANDBOX_TIMEOUT_MS ?? 1200000),
   /** Per-agent pi agentDir root: packages (extensions/skills/prompts) are installed under <root>/<agent_id>. */
   PI_AGENT_ROOT: process.env.PI_AGENT_ROOT ?? "./data/pi-agents",
-  /** Hostnames plugins may fetch through ctx.fetch ("*" = any). Empty denies all. */
+  /** Hostnames the runner itself may call on a session's behalf (MCP servers); "*" = any, empty denies all. Plugin egress is the sandbox's `network`, not this. */
   PLUGIN_FETCH_ALLOW: process.env.PLUGIN_FETCH_ALLOW ?? "*",
-  /** Allowlist of plugin packages that may run on the SHARED runner (operator-curated): "*" = any (default), a comma list of prefixes, or empty = none. */
+  /** Allowlist of plugin packages: "*" = any (default; plugin code only ever runs inside the session's sandbox), a comma list of prefixes, or empty = none. */
   PLUGIN_ALLOW: process.env.PLUGIN_ALLOW ?? "*",
-  /** Allowlist of plugin packages that may run in an ISOLATED sandbox host (plugin_host=sandbox). Default "*": the code runs in the user's own environment, so users can bring their own brain plugins. */
-  PLUGIN_ALLOW_SANDBOX: process.env.PLUGIN_ALLOW_SANDBOX ?? "*",
   /** When true the API rejects requests without a valid bearer token; when false, unauthenticated requests act as PMA_DEFAULT_PRINCIPAL. */
   AUTH_REQUIRED: (process.env.AUTH_REQUIRED ?? "false") === "true",
   /** The principal unauthenticated (dev) requests act as. Seeded by the schema. */

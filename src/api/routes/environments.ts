@@ -49,20 +49,17 @@ function mask<T extends { worker_key?: string | null }>(e: T): T & { worker_key_
 
 export const environments = new Hono()
   .post("/", async (c) => {
-    const body = await readJson<{ name?: string; provider?: string; image?: string; workspace?: unknown; network?: string; plugin_host?: string }>(c);
+    const body = await readJson<{ name?: string; provider?: string; image?: string; workspace?: unknown; network?: string; plugin_host?: unknown }>(c);
     if (body.network !== undefined && body.network !== "none" && body.network !== "bridge") throw invalid("network must be 'none' | 'bridge'");
-    if (body.plugin_host !== undefined && body.plugin_host !== "runner" && body.plugin_host !== "sandbox") throw invalid("plugin_host must be 'runner' | 'sandbox'");
-    if (body.plugin_host === "sandbox" && body.provider === "local") throw invalid("plugin_host 'sandbox' needs an isolating provider (docker | e2b)");
+    if (body.plugin_host !== undefined) throw invalid("plugin_host was removed: plugins always run inside the sandbox");
     if (!body.name) throw invalid("name is required");
     if (body.provider !== "local" && body.provider !== "docker" && body.provider !== "e2b" && body.provider !== "byoc") throw invalid("provider must be 'local' | 'docker' | 'e2b' | 'byoc'");
-    if (body.provider === "byoc" && body.plugin_host === "sandbox") throw invalid("plugin_host 'sandbox' is not available for byoc yet");
     const env = await repos.environments.create({
       owner_id: ownerId(c),
       name: body.name,
       provider: body.provider,
       image: validateImage(body.image),
       network: (body.network as "none" | "bridge") ?? "none",
-      plugin_host: (body.plugin_host as "runner" | "sandbox") ?? "runner",
       // byoc: a per-environment key the worker authenticates with; shown once, in this response only
       worker_key: body.provider === "byoc" ? `wk_${randomBytes(24).toString("base64url")}` : null,
       workspace: validateWorkspaceSpec(body.workspace),

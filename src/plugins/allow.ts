@@ -2,21 +2,12 @@ import path from "node:path";
 import { env } from "../shared/env.ts";
 
 /**
- * Plugin governance is about *where the plugin runs*, not who owns it. A plugin host has a placement:
- *   - "runner":  the operator's shared runner process (curated) — gated by PLUGIN_ALLOW.
- *   - "sandbox": the user's own isolated sandbox (plugin_host=sandbox) — gated by PLUGIN_ALLOW_SANDBOX
- *                (default "*"): the code runs in the user's environment, so users may bring their own
- *                "brain" plugins here safely.
- * Each list is "*" (any), empty (deny all), or a comma list of prefixes a package source must start
- * with (e.g. "npm:@acme/,/app/plugins/"). Enforced at host start by placement, plus a create-time
- * check that a package is runnable in *at least one* placement.
+ * Which plugin packages a deployment accepts (PLUGIN_ALLOW). Plugin code always runs inside the
+ * session's own sandbox, so the default is "*"; an operator narrows it to control what gets
+ * installed at all. "*" (any), empty (deny all), or a comma list of prefixes a package source must
+ * start with (e.g. "npm:@acme/,/app/plugins/"). Checked when a package is declared and at install.
  */
-export type Placement = "runner" | "sandbox";
-
-function rules(placement: Placement): string[] {
-  const raw = placement === "sandbox" ? env.PLUGIN_ALLOW_SANDBOX : env.PLUGIN_ALLOW;
-  return raw.split(",").map((s) => s.trim()).filter(Boolean);
-}
+const rules = (): string[] => env.PLUGIN_ALLOW.split(",").map((s) => s.trim()).filter(Boolean);
 
 /**
  * The form a source is matched in, or null when it cannot be matched safely against a prefix:
@@ -35,8 +26,8 @@ function canonical(pkg: string): string | null {
   return pkg;
 }
 
-export function isPackageAllowed(pkg: string, placement: Placement): boolean {
-  const rs = rules(placement);
+export function isPackageAllowed(pkg: string): boolean {
+  const rs = rules();
   if (rs.includes("*")) return true;
   const c = canonical(pkg);
   if (c === null) return false;
@@ -45,15 +36,7 @@ export function isPackageAllowed(pkg: string, placement: Placement): boolean {
   return rs.some((r) => (r.endsWith("/") ? c.startsWith(r) : c === r || c.startsWith(`${r}/`) || c.startsWith(`${r}@`)));
 }
 
-/** Disallowed entries for a specific placement (empty = all allowed there). */
-export function disallowedFor(packages: string[], placement: Placement): string[] {
-  return packages.filter((p) => !isPackageAllowed(p, placement));
-}
-
-/** Runnable in at least one placement (runner or sandbox). */
-export function isPackageEverAllowed(pkg: string): boolean {
-  return isPackageAllowed(pkg, "runner") || isPackageAllowed(pkg, "sandbox");
-}
-export function disallowedEverywhere(packages: string[]): string[] {
-  return packages.filter((p) => !isPackageEverAllowed(p));
+/** The entries PLUGIN_ALLOW rejects (empty = all allowed). */
+export function disallowed(packages: string[]): string[] {
+  return packages.filter((p) => !isPackageAllowed(p));
 }

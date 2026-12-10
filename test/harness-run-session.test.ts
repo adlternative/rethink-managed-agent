@@ -233,6 +233,33 @@ describe("runSession sandbox leases", () => {
     session: twoEnvSession(), events: [userMsg("go")], replies,
     environments: { env_db: envFixture("env_db") }, workspaces: { ws_db: wsFixture("ws_db") },
   });
+  it("one host receives resolved targets for both hands and keeps capabilities through release hooks", async () => {
+    const seen: any[] = [];
+    const lifecycle: string[] = [];
+    const h = fakeHost({ hooks: {
+      tool_call: (e) => { seen.push(e.invocation); },
+      tool_result: (e) => { seen.push(e.invocation); },
+      sandbox_acquired: async (e, caps) => {
+        await caps.sandboxWrite("acquired.txt", "ready", e.env);
+        lifecycle.push(`acquired:${e.env}`);
+      },
+      workspace_captured: async (e, caps) => { await caps.storeGet("captured", "agent"); lifecycle.push(`captured:${e.env}`); },
+      sandbox_released: async (e, caps) => { await caps.storeGet("released", "agent"); lifecycle.push(`released:${e.env}`); },
+    } });
+    const f = fakeDeps({ session: twoEnvSession(), events: [userMsg("go")], replies: [call("a", "bash", { command: "ls" }), call("b", "bash", { command: "ls", env: "db" }), text("done")], host: h.host, environments: { env_db: envFixture("env_db") }, workspaces: { ws_db: wsFixture("ws_db") } });
+    await runSession("sess_1", f.deps);
+    expect(seen.map((x) => [x.executionEnv, x.target.env])).toEqual([["main", "main"], ["main", "main"], ["main", "db"], ["main", "db"]]);
+    expect(lifecycle).toEqual(["acquired:main", "acquired:db", "captured:main", "released:main", "captured:db", "released:db"]);
+  });
+
+  it("a hook cannot switch the hand after target resolution", async () => {
+    const h = fakeHost({ hooks: { tool_call: () => ({ input: { command: "ls", env: "db" } }) } });
+    const f = fakeDeps({ session: twoEnvSession(), events: [userMsg("go")], replies: [call("a", "bash", { command: "ls" }), text("done")], host: h.host, environments: { env_db: envFixture("env_db") }, workspaces: { ws_db: wsFixture("ws_db") } });
+    await runSession("sess_1", f.deps);
+    expect(f.payloads("agent.tool_result")[0].is_error).toBe(true);
+    expect(f.acquires.map((a) => a.environmentId)).toEqual(["env_main"]);
+  });
+
   const bothEnvs = () => [call("c1", "bash", { command: "ls" }), call("c2", "bash", { command: "psql", env: "db" }), text("done")];
 
   it("the bash tool offers `env` with several environments and leases one sandbox per env", async () => {
@@ -306,7 +333,20 @@ describe("runSession sandbox leases", () => {
     const f = fakeDeps({ events: [userMsg("hi")], replies: [text("ok")], host: p.host });
     await runSession("sess_1", f.deps);
     expect(p.results[0]!.err).toMatch(/no environment "nope".*have: main/);
-    expect(f.acquires).toHaveLength(0);
+    expect(f.acquires.map((a) => a.environmentId)).toEqual(["env_main"]); // only the plugin host's own sandbox
+  });
+
+  it("a session with plugins leases the main sandbox up front and starts its host inside it", async () => {
+    const p = probing(async () => null);
+    const f = fakeDeps({ events: [userMsg("hi")], replies: [text("ok")], host: p.host });
+    const startedIn: string[] = [];
+    f.deps.pluginsFor = async () => ({ manifests: [{ name: "fake" } as never], skills: [], prompts: [], startHost: async (sb) => { startedIn.push(sb.id); return p.host as never; } });
+    await runSession("sess_1", f.deps);
+    expect(startedIn).toEqual(["sbx_env_main"]);
+    expect(f.types().indexOf("sandbox.acquired")).toBeLessThan(f.types().indexOf("agent.message"));
+    // the lease predates the host, so its hook is replayed once the host is up
+    expect(p.state.emitted.filter((e) => e.type === "sandbox_acquired")).toMatchObject([{ env: "main", sandboxId: "sbx_env_main" }]);
+    expect(p.state.emitted.map((e) => e.type).filter((t) => t.startsWith("sandbox_"))).toEqual(["sandbox_acquired", "sandbox_released"]);
   });
 });
 
@@ -507,50 +547,6 @@ describe("runSession MCP and client tools", () => {
   });
 });
 
-describe("runSession caps.fetch allowlist", () => {
-  it("matches the host or its subdomains only; '*' allows everything; bodies are truncated", async () => {
-    vi.stubGlobal("fetch", async () => new Response("y".repeat(300_000), { status: 200 }));
-    const urls = ["https://api.example.com/x", "https://example.com/", "https://evilexample.com/", "https://example.com.evil.io/", "not a url"];
-    const p = probing(async (caps) => {
-      const out: Record<string, string> = {};
-      for (const u of urls) out[u] = await caps.fetch(u, {}).then((r) => `ok:${r.body.length}`, (e) => `err:${(e as Error).message}`);
-      return out;
-    });
-    const f = fakeDeps({ events: [userMsg("hi")], replies: [text("ok")], host: p.host });
-    f.deps.principalFetchAllow = async () => "example.com";
-    await runSession("sess_1", f.deps);
-    const r = p.results[0]!.ok as Record<string, string>;
-    expect(r["https://api.example.com/x"]).toMatch(/^ok:/);
-    expect(Number(r["https://example.com/"]!.slice(3))).toBeLessThan(300_000);
-    expect(r["https://evilexample.com/"]).toMatch(/blocked/);
-    expect(r["https://example.com.evil.io/"]).toMatch(/blocked/);
-    expect(r["not a url"]).toMatch(/blocked/);
-
-    const star = probing(async (caps) => (await caps.fetch("https://anything.io/", {})).status);
-    const g = fakeDeps({ events: [userMsg("hi")], replies: [text("ok")], host: star.host });
-    g.deps.principalFetchAllow = async () => "*";
-    await runSession("sess_1", g.deps);
-    expect(star.results[0]).toEqual({ ok: 200 });
-  });
-
-  it("a redirect from an allowed host to a disallowed one is blocked (regression: fetch follows redirects unchecked)", async () => {
-    const secret = http.createServer((_q, s) => { s.end("METADATA-SECRET"); });
-    await new Promise<void>((r) => secret.listen(0, "localhost", r));
-    const secretPort = (secret.address() as AddressInfo).port;
-    const allowed = http.createServer((_q, s) => { s.writeHead(302, { location: `http://localhost:${secretPort}/latest/meta-data` }); s.end(); });
-    await new Promise<void>((r) => allowed.listen(0, "127.0.0.1", r));
-    try {
-      const p = probing((caps) => caps.fetch(`http://127.0.0.1:${(allowed.address() as AddressInfo).port}/r`, {}));
-      const f = fakeDeps({ events: [userMsg("hi")], replies: [text("ok")], host: p.host });
-      f.deps.principalFetchAllow = async () => "127.0.0.1";
-      await runSession("sess_1", f.deps);
-      expect(JSON.stringify(p.results[0])).not.toContain("METADATA-SECRET");
-    } finally {
-      secret.close(); allowed.close();
-    }
-  });
-});
-
 describe("runSession plugin capability scoping", () => {
   const withOther = (f: ReturnType<typeof fakeDeps>) => {
     f.sessions.set("sess_other", sessionFixture({ id: "sess_other", owner_id: "prc_b", workspace_id: "ws_other" }));
@@ -568,7 +564,7 @@ describe("runSession plugin capability scoping", () => {
     await runSession("sess_1", f.deps);
     const r = p.results[0]!.ok as any;
     expect(r.other).toMatch(/not found for this owner/);
-    expect(r.sinceLimit).toEqual(["session.status_running"]);
+    expect(r.sinceLimit).toEqual(["sandbox.acquired"]); // the newest event: plugins lease the sandbox up front
   });
 
   it("eventsGet with limit 0 returns no events (regression: slice(-0) returned all)", async () => {

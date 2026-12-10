@@ -6,7 +6,7 @@
  * under --workdir (one sub-directory per sandbox, file access confined to it) and posts results to
  * /worker/result. Nothing on the server ever connects into this machine.
  */
-import { spawn, execFile } from "node:child_process";
+import { spawn, execFile, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { cp, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -21,7 +21,10 @@ export type WorkerRequest =
   | { req_id: string; op: "read"; sandbox_id: string; path: string }
   | { req_id: string; op: "write"; sandbox_id: string; path: string; content_b64: string }
   | { req_id: string; op: "capture"; sandbox_id: string; prev: any }
-  | { req_id: string; op: "destroy"; sandbox_id: string };
+  | { req_id: string; op: "destroy"; sandbox_id: string }
+  | { req_id: string; op: "spawn"; sandbox_id: string; command: string; cwd?: string; env?: Record<string, string> }
+  | { req_id: string; op: "stdin"; sandbox_id: string; proc: string; data?: string; end?: boolean }
+  | { req_id: string; op: "kill"; sandbox_id: string; proc: string };
 
 export interface WorkerOptions {
   client: Client;
@@ -41,6 +44,8 @@ export async function runWorker(o: WorkerOptions): Promise<void> {
   const base = `/v1/environments/${encodeURIComponent(o.envId)}/worker`;
   const post = async (p: string, body: unknown) => o.client.read(await o.client.fetch("POST", `${base}/${p}`, { body: JSON.stringify(body), headers: { "content-type": "application/json", "x-worker-key": o.key } }));
   const sandboxes = new Set<string>();
+  /** Long-lived processes started by `spawn`, by the spawn's req_id. */
+  const procs = new Map<string, ChildProcessWithoutNullStreams>();
   const dirOf = (id: string) => path.join(workdir, id.replace(/[^A-Za-z0-9_-]/g, "_"));
   /** Resolve a sandbox-relative path and refuse anything that escapes the sandbox dir (symlinks included). */
   const inside = async (id: string, p: string) => {
@@ -131,6 +136,35 @@ export async function runWorker(o: WorkerOptions): Promise<void> {
           } else await done({ kind: "byoc", worker: o.workerId, path: dir }); // non-git: the files stay on this worker
           break;
         }
+        // A long-lived process with stdin (the plugin host). Not awaited: the loop keeps polling so
+        // its stdin frames and other requests keep flowing; `done` is posted when it exits.
+        case "spawn": {
+          const dir = dirOf(r.sandbox_id);
+          const cwd = r.cwd ? await inside(r.sandbox_id, r.cwd) : dir;
+          const id = r.req_id;
+          const child = spawn("bash", ["-lc", r.command], { cwd, env: { PATH: process.env.PATH ?? "", HOME: dir, LANG: process.env.LANG ?? "C.UTF-8", TERM: "dumb", ...r.env }, stdio: ["pipe", "pipe", "pipe"] });
+          procs.set(id, child);
+          child.stdin.on("error", () => {}); // EPIPE once the process is gone
+          const send = (stream: "stdout" | "stderr", data: string) => post("result", { req_id: id, type: "chunk", stream, data }).catch(() => {});
+          let pending: Promise<unknown> = Promise.resolve();
+          child.stdout.on("data", (d: Buffer) => { pending = pending.then(() => send("stdout", d.toString())); });
+          child.stderr.on("data", (d: Buffer) => { pending = pending.then(() => send("stderr", d.toString())); });
+          const finish = (code: number) => { if (!procs.delete(id)) return; void pending.then(() => post("result", { req_id: id, type: "done", ok: true, result: { code } })).catch(() => {}); };
+          child.on("error", () => finish(127));
+          child.on("close", (c, sig) => finish(c ?? (sig ? 137 : 1)));
+          break;
+        }
+        case "stdin": {
+          const child = procs.get(r.proc);
+          if (child && r.data !== undefined && child.stdin.writable) child.stdin.write(r.data);
+          if (child && r.end) child.stdin.end();
+          break;
+        }
+        case "kill": {
+          const child = procs.get(r.proc);
+          if (child) { child.stdin.end(); setTimeout(() => child.kill("SIGKILL"), 2000).unref(); }
+          break;
+        }
         case "destroy":
           sandboxes.delete(r.sandbox_id); // keep the directory: a later sandbox on this worker may reuse it
           log(`[worker] released ${r.sandbox_id}`);
@@ -144,4 +178,5 @@ export async function runWorker(o: WorkerOptions): Promise<void> {
       await post("result", { req_id: r.req_id, type: "done", ok: false, error: (e as Error).message ?? String(e) }).catch(() => {});
     }
   }
+  for (const child of procs.values()) child.kill("SIGKILL");
 }

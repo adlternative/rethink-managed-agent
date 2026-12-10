@@ -16,7 +16,12 @@ export type WorkerRequest =
   | { req_id: string; op: "read"; sandbox_id: string; path: string }
   | { req_id: string; op: "write"; sandbox_id: string; path: string; content_b64: string }
   | { req_id: string; op: "capture"; sandbox_id: string; prev: unknown }
-  | { req_id: string; op: "destroy"; sandbox_id: string };
+  | { req_id: string; op: "destroy"; sandbox_id: string }
+  // A long-lived process with stdin (the plugin host). `spawn` streams chunks and answers `done`
+  // {code} when it exits; `stdin` / `kill` address it by the spawn's req_id and are not answered.
+  | { req_id: string; op: "spawn"; sandbox_id: string; command: string; cwd?: string; env?: Record<string, string> }
+  | { req_id: string; op: "stdin"; sandbox_id: string; proc: string; data?: string; end?: boolean }
+  | { req_id: string; op: "kill"; sandbox_id: string; proc: string };
 export type WorkerResult =
   | { req_id: string; type: "chunk"; stream: "stdout" | "stderr"; data: string }
   | { req_id: string; type: "done"; ok: true; result?: unknown }

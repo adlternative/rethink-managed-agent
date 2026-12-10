@@ -73,30 +73,18 @@ out of scope until a concrete need appears.
 
 ## Plugin placement, governance & the getEvents capability
 
-Server-side plugins are **agent-behavior** ("the brain wears a hat"), and — like the sandbox that
-holds the "hands" — the plugin host is a *runtime with a placement*, not something only the operator
-can own. What matters is **where the plugin code executes**, not who authored it:
-
-| Placement | Where it runs | Isolation | Governance | Whose plugins |
-|---|---|---|---|---|
-| `runner` (default) | the operator's shared runner process | Node `--permission` + network lockdown | `PLUGIN_ALLOW` (curated; docker-compose sets `/app/plugins/`) | operator / trusted |
-| `sandbox` (`plugin_host=sandbox`) | inside the user's own session sandbox | the sandbox is the boundary | `PLUGIN_ALLOW_SANDBOX` (default `*`) | **the user can bring their own brain plugins** |
-
-Enforcement is placement-aware: a package is accepted at agent-create if it is runnable in *at least
-one* placement (`disallowedEverywhere`), and checked again at host start for the actual placement
-(`disallowedFor(pkgs, "runner"|"sandbox")`). So a user-authored orchestration plugin that the shared
-runner would reject runs fine when the session uses an isolated sandbox host — the code executes in
-the user's own environment, capability-mediated and network-governed.
+Plugin code has one placement: **inside the session's sandbox**. Hooks, tools and commands run in a
+host process the runner starts there for each run; the runner itself never imports plugin code. The
+sandbox is the isolation boundary, so users can bring their own plugins without the operator vetting
+them for the runner's sake. `PLUGIN_ALLOW` (default `*`; docker-compose sets `/app/plugins/`) is the
+one governance knob: which package sources may be installed at all, checked at agent/session create
+and again at install. Egress is the environment's `network`.
 
 **Per-tenant brain routing (implemented).** A runner scoped with `RUNNER_OWNERS=<principal ids>` claims only those owners' run jobs; empty = the shared operator brain. Jobs carry `owner_id`; on the Postgres queue this is a `WHERE owner_id = ANY(...)` filter on the SKIP-LOCKED claim. So a tenant runs their own brain runner (own agent-behavior plugins, own model keys) against the operator's service. Requires `MESSAGING_BACKEND=postgres` (the Redis backend is a single shared pool; a warning is logged if `RUNNER_OWNERS` is set without it). Redis per-owner-stream routing is a later option.
 
-**Roadmap — the plugin host as its own service.** Today the host is a child process of the runner
-(runner mode) or of the sandbox (sandbox mode). The natural next step is a third placement: a
-dedicated **per-tenant plugin-host service** (a "brain sandbox") — the same `PluginHost` protocol over
-a network transport instead of stdio, so a tenant's agent-behavior plugins run in their own isolated
-service (even their own cloud, BYOC-style), fully decoupled from the operator's runner. The seam is
-already there (PluginHost + the RPC protocol); only the transport and a `plugin_host=service` option
-are new.
+**Roadmap — the plugin host as its own service.** The host speaks the `PluginHost` protocol over the
+sandbox's stdio. The same protocol over a network transport would let a tenant run plugins in a
+dedicated service; nothing needs it today.
 
 **Control-plane vs agent-behavior** (matching Anthropic's split): `wake` / `getSession` / `emitEvent`
 / `provision` are control-plane mechanisms — they live in the runner/API/queue/SandboxProvider, not

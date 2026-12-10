@@ -10,7 +10,7 @@ src/infra/      db.ts (pg pool + typed repos), blobs.ts (S3/MinIO SigV4 client),
 src/sandbox/    manager.ts (SandboxManager: policy — leases, affinity reuse, conflict rejection, reap, list/get/destroy),
                 provider.ts (registry + process-wide manager), local.ts / docker.ts / e2b.ts (mechanism: create/connect/
                 destroy/capture only), workspace.ts (materialize/capture helpers), lease-store.ts (sandboxes table)
-src/plugins/    api.ts (plugin API + capabilities), host.ts (permission-restricted host process), client.ts
+src/plugins/    api.ts (plugin API + capabilities), host.ts (one process per run in the main sandbox), client.ts
                 (runner side: spawn, tools, hooks, capability serving), protocol.ts, installer.ts, pi-compat.ts
 src/harness/    pi-session.ts (EXPERIMENTAL: pi-coding-agent AgentSession, see docs/PI_EXTENSIONS.md),
                 tools.ts (bash/read/write/edit AgentTools over ctx.sandbox()), compaction.ts (pi summarizer + our cut point;
@@ -27,7 +27,7 @@ src/cli/        main.ts (thin client: create agent/env/session, send, stream)
    so the live loop picks it up via pi `getSteeringMessages`. `user.interrupt`: `PUBLISH interrupt:{session}`.
 2. Runner: subscribes to interrupts, then `claimRun` (one tx: status idle->running + `session.status_running`;
    a `running` session whose heartbeat is stale is taken over, a live one makes the job stay pending), folds
-   the whole log into pi context, lazily acquires sandbox on first tool call, runs pi `runAgentLoop`, appends
+   the whole log into pi context, leases the main sandbox for plugins (otherwise on demand), runs pi `runAgentLoop`, appends
    events as they happen, publishes StreamDelta. Steer entries with seq <= folded lastSeq are dropped (dupes).
 3. On loop end: capture workspace -> `workspace.captured` (+ optimistic `workspaces.ref` update), release
    lease -> `sandbox.released`, `finishRun` (one tx: `session.status_idle` + status idle + detect user

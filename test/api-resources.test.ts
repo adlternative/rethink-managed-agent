@@ -423,12 +423,12 @@ describe("vaults", () => {
 });
 
 describe("plugin catalogue", () => {
-  it("lists the deployment's bundled plugins with the source to attach and where each may run", async () => {
+  it("lists the deployment's bundled plugins with the source to attach and whether it is allowed", async () => {
     const r = await call("GET", "/v1/plugins");
     expect(r.status).toBe(200);
     const { data } = await r.json();
     const outcome = data.find((p: any) => p.name === "outcome");
-    expect(outcome).toMatchObject({ name: "outcome", allowed: { runner: true, sandbox: true } });
+    expect(outcome).toMatchObject({ name: "outcome", allowed: true });
     expect(outcome.source.endsWith("/plugins/outcome")).toBe(true);
     expect(outcome.description).toMatch(/outcome/i);
     expect(data.map((p: any) => p.name)).not.toContain("node_modules");
@@ -558,15 +558,14 @@ describe("BYOC worker routes", () => {
 });
 
 describe("environments", () => {
-  it("validates provider, name, network and plugin_host", async () => {
+  it("validates provider, name and network; plugin_host is gone", async () => {
     expect((await call("POST", "/v1/environments", { name: "e" })).status).toBe(400);
     expect((await call("POST", "/v1/environments", { name: "e", provider: "k8s" })).status).toBe(400);
     expect((await call("POST", "/v1/environments", { provider: "docker" })).status).toBe(400);
     expect((await call("POST", "/v1/environments", { name: "e", provider: "docker", network: "host" })).status).toBe(400);
-    expect((await call("POST", "/v1/environments", { name: "e", provider: "local", plugin_host: "sandbox" })).status).toBe(400);
-    expect((await call("POST", "/v1/environments", { name: "e", provider: "byoc", plugin_host: "sandbox" })).status).toBe(400);
+    expect((await call("POST", "/v1/environments", { name: "e", provider: "docker", plugin_host: "sandbox" })).status).toBe(400); // removed: plugins always run in the sandbox
     expect((await call("POST", "/v1/environments", { name: "e", provider: "docker", image: "Not An Image" })).status).toBe(400);
-    expect((await call("POST", "/v1/environments", { name: "e", provider: "docker", plugin_host: "sandbox", image: "node:22-alpine" })).status).toBe(201);
+    expect((await call("POST", "/v1/environments", { name: "e", provider: "docker", image: "node:22-alpine" })).status).toBe(201);
   });
 
   it("worker_key is generated only for byoc, shown once, and masked on GET/list", async () => {

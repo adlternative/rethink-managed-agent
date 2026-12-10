@@ -5,7 +5,6 @@ import { closeBus, onInterrupt, onProvidersChanged, popSteer, publish, pushSteer
 import { anyWorkerAlive } from "../infra/byoc.ts";
 import { resolveMcpCredentials } from "../infra/mcp-credentials.ts";
 import { consumeRuns, enqueueRun, queueDepth } from "../infra/queue.ts";
-import { disallowedFor } from "../plugins/allow.ts";
 import { createServer } from "node:http";
 import { counter, gauge, histogram, onScrape, render as renderMetrics } from "../infra/metrics.ts";
 import { log } from "../infra/log.ts";
@@ -40,36 +39,23 @@ const stopProvidersWatch = await onProvidersChanged(() => void reloadModels().ca
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
 /**
- * One plugin host per (agent id, package list); hosts are long-lived and serve every session of
- * that agent. Agents without packages get no host at all.
+ * Installed packages + their bundle, cached per (agent id, package list). The host itself is not
+ * cached: it runs inside each run's sandbox and ends with the run.
  */
 const pluginCache = new Map<string, Promise<AgentPlugins>>();
 function pluginsFor(agent: Parameters<RunDeps["pluginsFor"]>[0]): Promise<AgentPlugins> {
   const packages = agent.packages ?? [];
-  if (packages.length === 0) return Promise.resolve({ manifests: [], skills: [], prompts: [], runnerHost: () => Promise.reject(new Error("no packages")), bundle: () => Promise.reject(new Error("no packages")) });
+  if (packages.length === 0) return Promise.resolve({ manifests: [], skills: [], prompts: [], startHost: () => Promise.reject(new Error("no packages")) });
   const key = `${agent.id}:${JSON.stringify(packages)}`;
   let p = pluginCache.get(key);
   if (!p) {
     p = (async () => {
       const manifests = await ensurePackages(agent.id, packages);
       const content = await loadContent(manifests);
-      let runner: Promise<PluginHost> | null = null;
-      let started: PluginHost | null = null;
       return {
         manifests,
         ...content,
-        // a host whose process died is replaced on the next session instead of failing it forever
-        runnerHost: () => { if (started?.exitReason) { console.warn(`[plugins] ${agent.id}: ${started.exitReason}; restarting the runner host`); runner = null; started = null; } return (runner ??= (async () => {
-          const blocked = disallowedFor(packages, "runner");
-          if (blocked.length) throw new Error(`packages ${blocked.join(", ")} are not allowed on the shared runner (PLUGIN_ALLOW); attach an environment with plugin_host=sandbox to run them isolated in the user's own sandbox`);
-          return PluginHost.start(manifests, { agentId: agent.id, repoRoot: REPO_ROOT, extraReadDirs: [env.PI_AGENT_ROOT] });
-        })().then((host) => {
-          started = host;
-          for (const w of host.warnings) console.warn(`[plugins] ${agent.id}: ${w}`);
-          console.log(`[plugins] ${agent.id} (runner host): tools=${host.tools.map((t) => t.name).join(",") || "-"} hooks=${[...host.hooks].join(",") || "-"} skills=${content.skills.map((s) => s.name).join(",") || "-"}`);
-          return host;
-        }, (e) => { runner = null; throw e; })); },
-        bundle: () => { const blocked = disallowedFor(packages, "sandbox"); if (blocked.length) throw new Error(`packages ${blocked.join(", ")} are not allowed even in an isolated sandbox host (PLUGIN_ALLOW_SANDBOX)`); return buildHostBundle(manifests, REPO_ROOT); },
+        startHost: async (sandbox) => PluginHost.start(sandbox, await buildHostBundle(manifests, REPO_ROOT), { agentId: agent.id }),
       };
     })();
     pluginCache.set(key, p);

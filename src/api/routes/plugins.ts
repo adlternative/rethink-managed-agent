@@ -9,8 +9,7 @@ import { isPackageAllowed } from "../../plugins/allow.ts";
  *
  * Only the deployment's bundled plugins can be enumerated: an npm scope or a git host is not a list
  * anyone can read. So this is a catalogue of what ships with this deployment, each entry carrying the
- * source string to attach and whether the allowlist lets it run on the shared runner, in a sandbox
- * host, or neither. `PLUGIN_CATALOG_DIR` points at that directory; the default is the repo's own
+ * source string to attach and whether PLUGIN_ALLOW accepts it. `PLUGIN_CATALOG_DIR` points at that directory; the default is the repo's own
  * `plugins/`, which is the same path on the api and the runner in the standard deployment.
  */
 export interface PluginCatalogEntry {
@@ -18,8 +17,8 @@ export interface PluginCatalogEntry {
   /** the package source to attach (an absolute path on the runner) */
   source: string;
   description: string;
-  /** where this package may run, given PLUGIN_ALLOW / PLUGIN_ALLOW_SANDBOX */
-  allowed: { runner: boolean; sandbox: boolean };
+  /** whether PLUGIN_ALLOW lets this package be attached */
+  allowed: boolean;
 }
 
 /** Read the bundled catalogue. A directory without a package.json is not a plugin and is skipped. */
@@ -34,7 +33,7 @@ export async function pluginCatalog(): Promise<PluginCatalogEntry[]> {
     try {
       const pkg = JSON.parse(await readFile(path.join(source, "package.json"), "utf8")) as { description?: string; pma?: unknown; pi?: unknown };
       if (!pkg.pma && !pkg.pi) continue; // a plain npm package in the tree, not a plugin
-      out.push({ name, source, description: pkg.description ?? "", allowed: { runner: isPackageAllowed(source, "runner"), sandbox: isPackageAllowed(source, "sandbox") } });
+      out.push({ name, source, description: pkg.description ?? "", allowed: isPackageAllowed(source) });
     } catch { /* not a plugin */ }
   }
   return out;

@@ -405,7 +405,8 @@ role)` + `X-Org` parsing, with resource tables and repo logic untouched.
   a unique subject, a plugin cannot reach another subject's data. Phase 2 additionally adds `scope="principal"`
   (owner = `session.owner_id`) for a tenant-wide plugin store.
 - **Per-subject fetch allowlist**: `principals.fetch_allow` (a comma list or `*`); each run takes that
-  subject's policy, falling back to the deployment-level `PLUGIN_FETCH_ALLOW`.
+  subject's policy, falling back to the deployment-level `PLUGIN_FETCH_ALLOW`. It gates the runner's
+  own egress (MCP servers); plugin egress happens inside the sandbox and is its `network`.
 
 **Identity is a pluggable seam (isolation stays in the platform, identity goes to the business side)**. rethink
 owns only the *isolation* boundary (every resource carries `owner_id`, enforced in the repos); it doesn't
@@ -461,7 +462,7 @@ addition is **client/function tools**.
   value or the ciphertext — and `migrate` reseals plaintext left by older versions. A server may instead be
   declared **without** credentials and authenticated from the session's vaults (§19), the model Claude
   Managed Agents uses. `transport.type:"stdio"` is refused (400) rather than silently ignored; `web_search` maps to the existing
-  `plugins/web-search` pi plugin (`COMPAT_WEBSEARCH_PACKAGE`, needs `plugin_host=sandbox`+`network=bridge`);
+  `plugins/web-search` pi plugin (`COMPAT_WEBSEARCH_PACKAGE`, needs `network=bridge`);
   `multi_agent` maps to the team plugin (`COMPAT_TEAM_PACKAGE`, with `max_concurrent_subagents` advisory);
   `programmatic_tool_calling` stays accepted-and-ignored.
 - **Stream events**: native deltas/events are re-encoded to OpenAI names (`response.output_text.delta`,
@@ -525,13 +526,13 @@ is needed under `AUTH_REQUIRED=true`.)
 ## 17. The three layers, and who owns each
 
 The system is three layers, each an independent isolation domain that can be operator-run or
-tenant-owned. This is the reference mental model; the plugin "placements" of §16 live *inside* it.
+tenant-owned. This is the reference mental model; plugins (§18) run in layer 3.
 
 | Layer | Role | In the code | Anthropic split | Can be owned by |
 |---|---|---|---|---|
 | **1. Operator service** (control plane) | API, run queue, event log (truth), DB, provider registry, tenancy/auth, wake, sandbox provisioning policy | `src/api/*`, `src/infra/{queue,pubsub,db,events}.ts` | control-plane (`wake`/`getSession`/`emitEvent`/`provision`) | the operator |
-| **2. Brain** (runner / harness) | runs the agent loop, folds events → context, dispatches tools, hosts **agent-behavior plugins** | `src/runner/*`, `src/harness/*`, the runner-mode plugin host | the harness | operator (shared) **or the tenant** |
-| **3. Hands** (sandbox) | executes commands/tools; pluggable provider | `src/sandbox/*` (local/docker/e2b/byoc) | agent-behavior `execute` | operator or the tenant (BYOC) |
+| **2. Brain** (runner / harness) | runs the agent loop, folds events → context, dispatches tools, dispatches hooks to the plugin host and serves its `ctx` calls | `src/runner/*`, `src/harness/*` | the harness | operator (shared) **or the tenant** |
+| **3. Hands** (sandbox) | executes commands/tools **and all plugin code** (the plugin host); pluggable provider | `src/sandbox/*` (local/docker/e2b/byoc) | agent-behavior `execute` | operator or the tenant (BYOC) |
 
 Boundaries between the layers are already interfaces, so each is separately deployable:
 
@@ -552,10 +553,11 @@ Boundaries between the layers are already interfaces, so each is separately depl
   the operator's service, executing on their own hands sandbox — "the brain belongs to the user".
 - **Service**: the operator's control plane; multi-tenant via principals + owner-scoped data.
 
-**Plugin placement is a property of the brain**, not a fourth layer: an agent-behavior plugin runs in
-the brain (runner-mode host, operator-curated via `PLUGIN_ALLOW`) or is pushed down into the hands
-(sandbox-mode host, isolated in the tenant's sandbox, `PLUGIN_ALLOW_SANDBOX`). A future
-`plugin_host=service` is the brain's plugin host as its own per-tenant service — still layer 2.
+**Plugins are not a fourth layer, and they do not run in the brain.** Plugin code — hooks, tools,
+commands — executes in the hands: a host process inside the session's sandbox, one per run. The
+brain keeps the loop and the decision points; it sends each hook event to that host and applies the
+typed result. This keeps third-party code out of the process that holds model keys and the database,
+with one mechanism (the sandbox) instead of a second, weaker one (a permission-restricted process).
 
 ## 18. How plugins customize the agent loop
 
@@ -566,16 +568,16 @@ keeps the loop governable (`PLUGIN_ALLOW`), upgradable (the point is a versioned
 guts), and event-sourced (every change lands as an event, so replay still explains the state). A
 plugin that genuinely wants a different loop owns its own runner (§17), it does not fork the core.
 
-Two independent axes describe a plugin — do not conflate them:
+Where a plugin's code runs is fixed — the sandbox (§17) — so the only thing that distinguishes
+plugins is **reach**, what they act on: the **hands** (the sandbox's files, processes and network,
+directly or via `ctx.sandbox`) or the **brain** (`ctx.store`/`events`/`model`/`agents`/`session`,
+each an RPC the runner serves and scopes to the session). Consequences of the fixed placement:
 
-- **Placement** — where the plugin's *code* runs: the shared runner host (`plugin_host=runner`,
-  operator-vetted, persistent, `PLUGIN_ALLOW`) or inside the user's sandbox (`plugin_host=sandbox`,
-  isolated blast radius, `PLUGIN_ALLOW_SANDBOX`). A deployment/trust choice. `makeContext` is
-  identical in both, so the *same* plugin works either way.
-- **Reach** — what the plugin *acts on*: the **hands** (drives the sandbox via `ctx.sandbox`, or runs
-  in it) or the **brain** (only `ctx.store`/`events`/`model`/`agents`/`session`). "Hands plugin"
-  means reach, not placement: `verify` runs on the runner yet is a hands plugin (it remote-drives the
-  sandbox). Reach is decided by the capabilities used, not by where the code lives.
+- A session with plugins leases its main sandbox at run start: `input`, `before_agent_start` and
+  `context` fire before the first model request, so the lease cannot be lazy.
+- The host is per run. In-memory plugin state does not outlive the run; `ctx.store` does.
+- `ctx.fetch` is local to the host; egress policy is the environment's `network`.
+- Every provider must be able to run a long-lived process with stdin (`Sandbox.spawn`).
 
 ### 18.1 Two shapes of decision point
 
@@ -610,8 +612,8 @@ principled, not incidental:
   - *All TUI / interactive* — `ctx.ui.*`, `registerMessageRenderer`/`EntryRenderer`/
     `MarkdownTransformer`, `registerShortcut`, `registerFlag`, `setLabel`, `model_select` /
     `thinking_level_select`, `user_bash`, `ui_prompt_*`. The server is headless.
-  - *`registerProvider` / OAuth / `login`* — a plugin shipping provider credentials is exactly the
-    ambient authority the API forbids; providers are operator infrastructure (layer 1), DB-configured.
+  - *`registerProvider` / OAuth / `login`* — provider credentials stay on the runner and never enter
+    the sandbox where plugins run; providers are operator infrastructure (layer 1), DB-configured.
   - *`sessionManager`, `session_before_switch`/`_fork`/`_tree`, `project_trust`* — interactive
     session-file management; our sessions are event logs managed by the platform, and trust is
     `PLUGIN_ALLOW` governance, not an interactive prompt.

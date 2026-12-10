@@ -160,11 +160,11 @@ pma sessions create --agent <agent> --env env_x --message "uname -a"
 ```
 
 The worker never accepts inbound connections: it long-polls `POST /v1/environments/:id/worker/poll`
-(authenticated with the key) for create / exec / read / write / capture / destroy requests, runs them
+(authenticated with the key) for create / exec / read / write / capture / destroy / spawn requests, runs them
 under one directory per sandbox (file access confined to it, commands with an allow-listed env), and posts
 results back; the runner relays over Redis. A sandbox whose worker stops heartbeating (60s) is retired, and a
 run on an environment with no worker connected fails immediately with instructions instead of hanging.
-Runner-side plugins work unchanged; `plugin_host: "sandbox"` is not available for byoc yet.
+Plugins run on the worker too: the plugin host is a process the worker spawns in the sandbox directory (needs `node` ≥ 22.18 on that machine, and a worker recent enough to know `spawn`).
 
 ## BYOK (bring your own model key)
 

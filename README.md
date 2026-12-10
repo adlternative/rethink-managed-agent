@@ -164,10 +164,9 @@ They share nothing but the event JSON.
 
 Agents are extended with **pma plugins**: tools, hooks (`tool_call` / `tool_result` / `context` / turn
 and session events), skills and prompt templates, packaged like pi packages (`npm:`, `git:`, or a path).
-Plugins run either in a per-agent host process on the runner (Node permission model + network lockdown;
-only `ctx` — sandbox, store, model, sub-agent, allow-listed fetch — reaches the world) or, per environment
-(`plugin_host: "sandbox"`), inside the leased sandbox where they may use fs and the network directly and the
-sandbox is the boundary. Pure-tool / pure-hook pi packages load through a compat
+Plugin code — hooks included — never runs on the runner: each run starts a plugin host inside the
+session's sandbox, where plugins may use fs and the network directly and the sandbox is the boundary;
+`ctx` (store, model, events, sub-agents, session) calls back to the runner. Pure-tool / pure-hook pi packages load through a compat
 adapter. Samples in `plugins/`: goal, fork, safety-net, web-fetch. See [docs/PLUGINS.md](docs/PLUGINS.md).
 
 ```bash
@@ -195,7 +194,7 @@ Bundled CLI commands (`npm run cli -- --help`, and `<command> --help` for the fl
 | Command | Subcommands |
 |---|---|
 | `agents` | `list`, `get <id>`, `create <name> <provider/model> [--system S \| --system-file F] [--tools a,b] [--packages p1,p2] [--skills s1,s2]`, `update <id> [...]`, `delete <id>` (removed if unused, archived if sessions reference it) |
-| `envs` | `list`, `get <id>`, `create <name> --provider local\|docker\|e2b\|byoc [--image I] [--network none\|bridge] [--plugin-host runner\|sandbox] [--git URL [--ref R]]`, `delete <id>` (removed if unused, archived if sessions are attached; byoc prints the `worker_key` once) |
+| `envs` | `list`, `get <id>`, `create <name> --provider local\|docker\|e2b\|byoc [--image I] [--network none\|bridge] [--git URL [--ref R]]`, `delete <id>` (removed if unused, archived if sessions are attached; byoc prints the `worker_key` once) |
 | `sessions` | `list [--status S] [--all]`, `get`, `create --agent A --env E [--model p/m] [--message T] [--packages npm:x,/path] [--memory-stores mem[:path],..] [--vaults vault_a,vault_b] [--environments main=env,k=env[:fork]] [--parent sess]`, `delete`, `archive`, `prompt`, `set-system`, `attach`, `mount`, `unmount`, `skill add\|remove`, `packages list\|add\|remove` |
 | `send` | `send <session> <text...> [--file a.png,b.pdf] [--wait [--timeout SEC]]` |
 | `stream` / `events` / `interrupt` | `stream <session> [--since SEQ]`, `events <session> [--since SEQ] [--limit N]` (follows every page), `interrupt <session>` |

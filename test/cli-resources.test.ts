@@ -71,17 +71,17 @@ describe("cli resource commands", () => {
   });
 
   it("agents update --no-system sends null; a disallowed package 400 surfaces its message", async () => {
-    const s = await serve((r, res) => (r.method === "POST" ? apiError(res, 400, "invalid_request_error", "these plugin packages are not allowed in any placement: npm:evil") : echo(r, res)));
+    const s = await serve((r, res) => (r.method === "POST" ? apiError(res, 400, "invalid_request_error", "these plugin packages are not allowed (PLUGIN_ALLOW): npm:evil") : echo(r, res)));
     expect((await cli(s.url, ["agents", "update", "agent_1", "--no-system", "--model", "anthropic/claude-sonnet-4-6"])).code).toBe(0);
     expect(s.requests[0]).toMatchObject({ method: "PATCH", path: "/v1/agents/agent_1", json: { system: null, model: { provider: "anthropic", id: "claude-sonnet-4-6" } } });
     const r = await cli(s.url, ["agents", "create", "x", "qoder/kmodel", "--packages", "npm:evil"]);
-    expect(r).toMatchObject({ code: 1, stderr: "HTTP 400 invalid_request_error: these plugin packages are not allowed in any placement: npm:evil\n" });
+    expect(r).toMatchObject({ code: 1, stderr: "HTTP 400 invalid_request_error: these plugin packages are not allowed (PLUGIN_ALLOW): npm:evil\n" });
   });
 
-  it("envs create maps network / plugin-host / git ref, and a byoc worker_key gets a start hint", async () => {
+  it("envs create maps network / git ref, and a byoc worker_key gets a start hint", async () => {
     const s = await serve((r, res) => sendJson(res, 201, { id: "env_b", worker_key: r.json.provider === "byoc" ? "wk_secret" : null, ...r.json }));
-    expect((await cli(s.url, ["envs", "create", "web", "--provider", "docker", "--image", "node:22-alpine", "--network", "bridge", "--plugin-host", "sandbox", "--git", "https://github.com/x/y", "--ref", "main"])).code).toBe(0);
-    expect(s.requests[0]!.json).toEqual({ name: "web", provider: "docker", image: "node:22-alpine", network: "bridge", plugin_host: "sandbox", workspace: { kind: "git", remote: "https://github.com/x/y", ref: "main" } });
+    expect((await cli(s.url, ["envs", "create", "web", "--provider", "docker", "--image", "node:22-alpine", "--network", "bridge", "--git", "https://github.com/x/y", "--ref", "main"])).code).toBe(0);
+    expect(s.requests[0]!.json).toEqual({ name: "web", provider: "docker", image: "node:22-alpine", network: "bridge", workspace: { kind: "git", remote: "https://github.com/x/y", ref: "main" } });
     const byoc = await cli(s.url, ["env", "create", "--name", "laptop", "--provider", "byoc"]);
     expect(byoc.code).toBe(0);
     expect(JSON.parse(byoc.stdout).worker_key).toBe("wk_secret");
@@ -104,14 +104,14 @@ describe("cli resource commands", () => {
 
   it("plugins list shows the catalogue and passes a search query", async () => {
     const s = await serve((r, res) => sendJson(res, 200, { data: [
-      { name: "outcome", source: "/app/plugins/outcome", description: "grade the run against a rubric", allowed: { runner: true, sandbox: true } },
-      { name: "team", source: "/app/plugins/team", description: "agent teams", allowed: { runner: false, sandbox: true } },
+      { name: "outcome", source: "/app/plugins/outcome", description: "grade the run against a rubric", allowed: true },
+      { name: "team", source: "/app/plugins/team", description: "agent teams", allowed: false },
     ] }));
     const all = await cli(s.url, ["plugins"]);
     expect(all.code).toBe(0);
     expect(all.stdout).toContain("/app/plugins/outcome");
-    expect(all.stdout).toContain("runner+sandbox");
-    expect(all.stdout).toContain("sandbox"); // team runs only there
+    expect(all.stdout).toContain("yes");
+    expect(all.stdout).toContain("blocked"); // team is outside PLUGIN_ALLOW
     expect((await cli(s.url, ["plugins", "outcome"])).code).toBe(0);
     expect((await cli(s.url, ["plugins", "search", "outcome"])).code).toBe(0);
     // a bare word is taken as the search query, the same as `plugins search <word>`
